@@ -208,6 +208,17 @@ jobs:
             "release-assets/SHA256SUMS.txt"
           )
 
+          # Ensure public updates repository is initialized (GitHub forbids releases on empty repos)
+          gh api "repos/$env:UPDATES_REPO/contents/README.md" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Initializing empty public updates repository $env:UPDATES_REPO with README.md..."
+            $readmeText = "# Poma AI — Canal público de actualizaciones`n`nEste repositorio aloja únicamente los instaladores firmados, firmas Minisign y latest.json para el actualizador integrado de Poma AI.`n"
+            $readmeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($readmeText))
+            gh api -X PUT "repos/$env:UPDATES_REPO/contents/README.md" `
+              -f message="chore: initialize public updates repository" `
+              -f content="$readmeB64" *> $null
+          }
+
           gh release view $tag --repo $env:UPDATES_REPO *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag already exists in $env:UPDATES_REPO; updating assets..."
