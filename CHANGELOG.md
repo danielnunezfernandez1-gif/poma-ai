@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.3] — 2026-12-26
+### Novedades y correcciones
+- **Informes de novedades desplegables por versión**: la pestaña **Versión** ahora integra directamente el historial completo de informes (`v0.1.0` hasta la versión actual y futuras versiones detectadas) con paneles desplegables interactivos para consultar en cualquier momento las novedades y correcciones de cada versión, incluso sin conexión o cuando Poma AI ya está al día.
+
 ## [0.3.2] — 2026-12-26
 ### Correcciones
 - **Ollama 100% en segundo plano al iniciarlo desde Poma AI**: al pulsar *Ejecutar Ollama* (o desde Poma Auto), ahora arranca directamente el demonio local `ollama.exe serve` con `CREATE_NO_WINDOW` y entrada/salida nula, evitando que se abra tanto la ventana de Ollama Desktop como cualquier consola CMD en pantalla.

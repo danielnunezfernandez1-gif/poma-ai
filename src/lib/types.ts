@@ -389,6 +389,12 @@ export interface AutomationCapabilityInfo {
   definitions: AutomationDefinition[];
 }
 
+export interface ChangelogEntry {
+  version: string;
+  date: string;
+  notes: string;
+}
+
 export interface VersionInfo {
   app_name: string;
   current_version: string;
@@ -397,6 +403,7 @@ export interface VersionInfo {
   channel: string;
   endpoint: string;
   pubkey_configured: boolean;
+  changelog: ChangelogEntry[];
 }
 
 export interface UpdateCheckResult {

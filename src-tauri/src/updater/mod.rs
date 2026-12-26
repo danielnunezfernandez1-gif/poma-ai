@@ -28,6 +28,15 @@ const EMBEDDED_UPDATER_ENDPOINT: &str = match option_env!("POMA_UPDATER_ENDPOINT
     None => "",
 };
 
+const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangelogEntry {
+    pub version: String,
+    pub date: String,
+    pub notes: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionInfo {
     pub app_name: String,
@@ -37,6 +46,7 @@ pub struct VersionInfo {
     pub channel: String,
     pub endpoint: String,
     pub pubkey_configured: bool,
+    pub changelog: Vec<ChangelogEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +194,47 @@ pub fn normalize_updater_endpoint(raw: &str) -> PomaResult<String> {
     Ok(parsed.to_string())
 }
 
+pub fn parse_changelog(raw: &str) -> Vec<ChangelogEntry> {
+    let mut entries = Vec::new();
+    let mut current_version: Option<String> = None;
+    let mut current_date = String::new();
+    let mut buffer: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## [") {
+            if let Some(ver) = current_version.take() {
+                entries.push(ChangelogEntry {
+                    version: ver,
+                    date: current_date.clone(),
+                    notes: buffer.join("\n").trim().to_string(),
+                });
+                buffer.clear();
+            }
+            if let Some((ver, after)) = rest.split_once(']') {
+                current_version = Some(ver.trim().to_string());
+                current_date = after
+                    .trim()
+                    .trim_start_matches(['—', '-', '–'])
+                    .trim()
+                    .to_string();
+            }
+        } else if current_version.is_some() {
+            buffer.push(line.to_string());
+        }
+    }
+
+    if let Some(ver) = current_version {
+        entries.push(ChangelogEntry {
+            version: ver,
+            date: current_date,
+            notes: buffer.join("\n").trim().to_string(),
+        });
+    }
+
+    entries
+}
+
 pub fn get_version_info(app: &AppHandle, db: &Database) -> VersionInfo {
     VersionInfo {
         app_name: "Poma AI".to_string(),
@@ -193,6 +244,7 @@ pub fn get_version_info(app: &AppHandle, db: &Database) -> VersionInfo {
         channel: "stable".to_string(),
         endpoint: effective_endpoint(app, db),
         pubkey_configured: effective_pubkey(app).is_some(),
+        changelog: parse_changelog(EMBEDDED_CHANGELOG),
     }
 }
 
@@ -587,7 +639,7 @@ mod tests {
     fn test_tauri_conf_updater_points_to_public_updates_repo() {
         let raw = include_str!("../../tauri.conf.json");
         let conf: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
-        assert_eq!(conf["version"], "0.3.2");
+        assert_eq!(conf["version"], "0.3.3");
         assert_eq!(conf["bundle"]["createUpdaterArtifacts"], true);
         assert_eq!(conf["plugins"]["updater"]["windows"]["installMode"], "passive");
         let endpoints = conf["plugins"]["updater"]["endpoints"]
@@ -595,5 +647,14 @@ mod tests {
             .expect("updater endpoints array");
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0], DEFAULT_PUBLIC_UPDATES_ENDPOINT);
+    }
+
+    #[test]
+    fn test_parse_embedded_changelog() {
+        let entries = parse_changelog(EMBEDDED_CHANGELOG);
+        assert!(entries.len() >= 6, "expected at least 6 version entries, got {}", entries.len());
+        assert_eq!(entries[0].version, "0.3.3");
+        assert!(!entries[0].notes.is_empty());
+        assert!(entries.iter().any(|e| e.version == "0.1.0" && !e.notes.is_empty()));
     }
 }
