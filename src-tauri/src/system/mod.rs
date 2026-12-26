@@ -441,19 +441,56 @@ fn query_windows_thermal_zone_c() -> Option<f32> {
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, val)) = *guard {
-            if ts.elapsed() < Duration::from_secs(45) {
+            if ts.elapsed() < Duration::from_secs(6) {
                 return val;
             }
         }
     }
 
-    // Win32_PerfFormattedData_Counters_ThermalZoneInformation works without admin rights (returns Kelvin).
+    // 1) Try LibreHardwareMonitor / OpenHardwareMonitor WMI (real CPU Package/Tctl/Core sensors).
+    // 2) Fallback to Windows ACPI thermal zones, filtering out the notorious static dummy ACPI
+    //    constants (e.g. 301 K / 3010 dK = 27.85 °C -> 27.9 °C) that desktop BIOSes hardcode.
     let ps = r#"
-      $t = (Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Where-Object { $_.Temperature -gt 200 } | Select-Object -First 1).Temperature;
-      if ($t) { [math]::Round($t - 273.15, 1) } else {
-        $a = (Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentTemperature;
-        if ($a) { [math]::Round(($a / 10.0) - 273.15, 1) }
+      $temp = $null;
+      foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
+        $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue |
+          Where-Object { $_.SensorType -eq 'Temperature' -and $_.Value -gt 5 -and $_.Value -lt 130 };
+        if ($sensors) {
+          $pick = $sensors | Where-Object { $_.Name -match 'Package|Tctl|Tdie|CPU Core|Core Average|Core Max|CPU' } | Select-Object -First 1;
+          if (-not $pick) { $pick = $sensors | Select-Object -First 1; }
+          if ($pick) { $temp = [math]::Round([double]$pick.Value, 1); break }
+        }
       }
+      if ($null -eq $temp) {
+        $zones = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue;
+        if ($zones) {
+          foreach ($z in $zones) {
+            $raw = if ($z.HighPrecisionTemperature -gt 2000) { ($z.HighPrecisionTemperature / 10.0) - 273.15 }
+                   elseif ($z.Temperature -gt 200) { $z.Temperature - 273.15 }
+                   else { $null };
+            if ($null -ne $raw -and $raw -gt 5 -and $raw -lt 130) {
+              $r = [math]::Round($raw, 1);
+              if ([math]::Abs($r - 27.9) -gt 0.15 -and [math]::Abs($r - 27.8) -gt 0.15 -and [math]::Abs($r - 25.0) -gt 0.15) {
+                $temp = $r; break
+              }
+            }
+          }
+        }
+      }
+      if ($null -eq $temp) {
+        $acpi = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue;
+        if ($acpi) {
+          foreach ($a in $acpi) {
+            if ($a.CurrentTemperature -gt 2000) {
+              $r = [math]::Round(($a.CurrentTemperature / 10.0) - 273.15, 1);
+              if ($r -gt 5 -and $r -lt 130 -and [math]::Abs($r - 27.9) -gt 0.15 -and [math]::Abs($r - 27.8) -gt 0.15 -and [math]::Abs($r - 25.0) -gt 0.15) {
+                $temp = $r; break
+              }
+            }
+          }
+        }
+      }
+      if ($null -ne $temp) { $temp }
     "#;
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
@@ -468,7 +505,7 @@ fn query_windows_thermal_zone_c() -> Option<f32> {
             .replace(',', ".")
             .parse::<f32>()
             .ok()?;
-        if val > 1.0 && val < 140.0 { Some(val) } else { None }
+        if val > 5.0 && val < 130.0 { Some(val) } else { None }
     });
 
     if let Ok(mut guard) = cache.lock() {
@@ -573,13 +610,34 @@ fn collect_software_summary() -> SoftwareSummary {
                 _ => Vec::new(),
             }
         };
-        // Only count real current-user startup apps (HKCU Run + user Startup folder), excluding PowerShell PS* metadata and desktop.ini
+        // Only count ACTIVE (enabled) current-user startup apps by cross-checking Windows StartupApproved keys
+        // (disabled apps remain in HKCU\...\Run but have an odd first byte like 0x03 in StartupApproved\Run).
         startup_items = run_ps(
             "$items = @(); \
+             $approvedRun = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -ErrorAction SilentlyContinue; \
              $reg = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction SilentlyContinue; \
-             if ($reg) { $items += ($reg.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | Select-Object -ExpandProperty Name) }; \
+             if ($reg) { \
+               foreach ($p in ($reg.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' })) { \
+                 $disabled = $false; \
+                 if ($approvedRun -and $approvedRun.PSObject.Properties[$p.Name]) { \
+                   $b = $approvedRun.PSObject.Properties[$p.Name].Value; \
+                   if ($b -is [byte[]] -and $b.Length -gt 0 -and (($b[0] -band 1) -eq 1)) { $disabled = $true } \
+                 }; \
+                 if (-not $disabled) { $items += $p.Name } \
+               } \
+             }; \
+             $approvedDir = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder' -ErrorAction SilentlyContinue; \
              $dir = [Environment]::GetFolderPath('Startup'); \
-             if (Test-Path $dir) { $items += (Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | Select-Object -ExpandProperty BaseName) }; \
+             if (Test-Path $dir) { \
+               foreach ($f in (Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) { \
+                 $disabled = $false; \
+                 if ($approvedDir -and $approvedDir.PSObject.Properties[$f.Name]) { \
+                   $b = $approvedDir.PSObject.Properties[$f.Name].Value; \
+                   if ($b -is [byte[]] -and $b.Length -gt 0 -and (($b[0] -band 1) -eq 1)) { $disabled = $true } \
+                 }; \
+                 if (-not $disabled) { $items += $f.BaseName } \
+               } \
+             }; \
              $items | Sort-Object -Unique",
         );
         installed_apps_sample = run_ps(

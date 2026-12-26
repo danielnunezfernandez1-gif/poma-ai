@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1] — 2026-12-26
+### Correcciones
+- **Falso positivo de arranque en Poma Optimizer corregido**: en Windows, las aplicaciones deshabilitadas desde el Administrador de tareas permanecen en `HKCU\...\Run` pero marcadas como desactivadas en `Explorer\StartupApproved\Run` y `StartupFolder`. Ahora se cruza dicha clave para contar únicamente las aplicaciones de inicio realmente **activas** y mostrar sus nombres exactos en la evidencia.
+- **Pestaña Versión persistente y más limpia**: el informe de última versión y el progreso de actualización ahora se conservan en el estado global al cambiar de pestaña y volver, y se han retirado los paneles innecesarios de *Origen de actualizaciones* y *Arquitectura de actualizaciones*.
+- **Temperatura de CPU en Windows (fin del valor fijo `27.9 °C`)**: prioriza sensores reales de `LibreHardwareMonitor` / `OpenHardwareMonitor` (WMI) cuando están disponibles, filtra el valor ficticio estático de zonas ACPI de Windows (`301 K` = `27.9 °C`) para no mostrar lecturas falsas congeladas y reduce la caché térmica a 6 segundos para refresco en vivo.
+
 ## [0.3.0] — 2026-12-26
 ### Novedades
 - **Nuevo logo e icono oficial de Poma AI**: aplicado en la interfaz interna, favicon, icono de ventana, instalador de Windows y acceso directo de escritorio.

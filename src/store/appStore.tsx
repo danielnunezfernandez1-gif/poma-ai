@@ -10,6 +10,9 @@ import type {
   PendingAuthorization,
   ProviderStatus,
   SystemAlert,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+  VersionInfo,
 } from "../lib/types";
 
 export interface ToastItem {
@@ -56,7 +59,7 @@ interface AppContextValue {
   guardianPrompt: GuardianPromptState | null;
   confirmWithGuardian: (auth: PendingAuthorization) => Promise<boolean>;
   resolveGuardianPrompt: (approved: boolean) => Promise<void>;
-  // v0.2.0 global persistent state
+  // Global persistent state
   activeGenerations: Record<string, ActiveGeneration>;
   beginGeneration: (conversationId: string, model: string) => void;
   endGeneration: (conversationId: string) => void;
@@ -64,6 +67,15 @@ interface AppContextValue {
   setSystemAlerts: (alerts: SystemAlert[]) => void;
   pendingFolderRequests: FolderAccessRequestRecord[];
   refreshFolderRequests: () => Promise<void>;
+  // Persistent version & update state (survives tab switches)
+  versionInfo: VersionInfo | null;
+  updateCheckResult: UpdateCheckResult | null;
+  checkingUpdates: boolean;
+  installingUpdate: boolean;
+  updateProgress: UpdateProgressEvent | null;
+  installedUpdateVersion: string | null;
+  checkForUpdates: (silent?: boolean) => Promise<void>;
+  installUpdate: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -85,6 +97,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [activeGenerations, setActiveGenerations] = useState<Record<string, ActiveGeneration>>({});
   const [systemAlerts, setSystemAlerts] = useState<SystemAlert[]>([]);
   const [pendingFolderRequests, setPendingFolderRequests] = useState<FolderAccessRequestRecord[]>([]);
+  const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState<boolean>(false);
+  const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [installedUpdateVersion, setInstalledUpdateVersion] = useState<string | null>(null);
   const initializedRef = useRef(false);
 
   const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
@@ -261,13 +279,65 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [guardianPrompt, pushToast]
   );
 
+  const checkForUpdates = useCallback(
+    async (silent = false) => {
+      if (!nativeReady) return;
+      setCheckingUpdates(true);
+      if (!silent) {
+        setInstalledUpdateVersion(null);
+        setUpdateProgress(null);
+      }
+      try {
+        const res = await api.checkForUpdates();
+        setUpdateCheckResult(res);
+        if (!silent) {
+          if (res.status === "update_available") {
+            pushToast("info", `Nueva versión disponible: v${res.next_version}`);
+          } else if (res.status === "up_to_date") {
+            pushToast("success", "Poma AI está actualizado.");
+          }
+        }
+      } catch (e) {
+        if (!silent) {
+          pushToast("error", `Error al comprobar actualizaciones: ${formatShortError(e)}`);
+        }
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [nativeReady, pushToast]
+  );
+
+  const installUpdate = useCallback(async () => {
+    if (!nativeReady) return;
+    setInstallingUpdate(true);
+    setUpdateProgress({ stage: "downloading", downloaded: 0, total: null, percent: 0 });
+    try {
+      const res = await api.installUpdate();
+      setInstalledUpdateVersion(res.installed_version);
+      pushToast("success", res.message);
+    } catch (e) {
+      setUpdateProgress(null);
+      pushToast("error", formatShortError(e));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }, [nativeReady, pushToast]);
+
   useEffect(() => {
     if (initializedRef.current) return;
     initializedRef.current = true;
     void refreshOverview();
     void refreshDiscovery(true);
     void refreshFolderRequests();
-  }, [refreshOverview, refreshDiscovery, refreshFolderRequests]);
+    if (nativeReady) {
+      api
+        .getVersionInfo()
+        .then(setVersionInfo)
+        .catch(() => {});
+      void checkForUpdates(true);
+    }
+  }, [nativeReady, refreshOverview, refreshDiscovery, refreshFolderRequests, checkForUpdates]);
 
   // Global event listeners so streaming chat, alerts, and Guardian folder requests persist across tab switches!
   useEffect(() => {
@@ -353,6 +423,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
       .then((u) => unlisteners.push(u));
 
+    void api
+      .onUpdateProgress((ev) => {
+        setUpdateProgress(ev);
+      })
+      .then((u) => unlisteners.push(u));
+
     return () => {
       for (const u of unlisteners) u();
     };
@@ -402,6 +478,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSystemAlerts,
       pendingFolderRequests,
       refreshFolderRequests,
+      versionInfo,
+      updateCheckResult,
+      checkingUpdates,
+      installingUpdate,
+      updateProgress,
+      installedUpdateVersion,
+      checkForUpdates,
+      installUpdate,
     }),
     [
       activeSection,
@@ -434,6 +518,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       systemAlerts,
       pendingFolderRequests,
       refreshFolderRequests,
+      versionInfo,
+      updateCheckResult,
+      checkingUpdates,
+      installingUpdate,
+      updateProgress,
+      installedUpdateVersion,
+      checkForUpdates,
+      installUpdate,
     ]
   );
 

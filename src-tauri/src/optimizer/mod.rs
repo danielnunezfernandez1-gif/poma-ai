@@ -242,15 +242,27 @@ pub fn analyze_snapshot(snap: &SystemSnapshot) -> Vec<OptimizationFinding> {
         }
     }
 
-    // General startup hygiene recommendation
+    // General startup hygiene recommendation (only active/enabled user startup apps)
     if snap.software.startup_items.len() >= 8 {
+        let sample = snap
+            .software
+            .startup_items
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         findings.push(OptimizationFinding {
             id: "startup-many-items".into(),
             category: FindingCategory::Possible,
             severity: "low".into(),
-            title: "Múltiples aplicaciones de inicio detectadas".into(),
-            diagnosis: "Se detectaron 8 o más elementos configurados en el arranque.".into(),
-            evidence: format!("{} elementos registrados en inicio.", snap.software.startup_items.len()),
+            title: "Múltiples aplicaciones de inicio activas".into(),
+            diagnosis: "Se detectaron 8 o más aplicaciones habilitadas en el arranque del usuario.".into(),
+            evidence: format!(
+                "{} elemento(s) activo(s) en inicio: {}.",
+                snap.software.startup_items.len(),
+                sample
+            ),
             proposed_change: "Abrir la configuración oficial de aplicaciones de inicio de Windows para desactivar las innecesarias.".into(),
             expected_benefit: "Arranque más rápido y menor memoria ocupada en reposo.".into(),
             risks: "Deshabilitar utilidades de audio/drivers o antivirus puede afectar funciones del equipo.".into(),
