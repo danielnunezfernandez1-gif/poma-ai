@@ -228,3 +228,29 @@ jobs:
             Write-Host "Creating release $tag in $env:UPDATES_REPO..."
             gh release create $tag @files --repo $env:UPDATES_REPO --title "Poma AI $tag" --notes-file "release-assets/RELEASE_NOTES.md" --latest
           }
+
+      - name: Sync installer to public installers repository (optional)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
+          INSTALLERS_REPO: danielnunezfernandez1-gif/poma-ai-installers
+        run: |
+          $tag = "${{ steps.prep.outputs.tag }}"
+          $installer = Get-ChildItem -Path "release-assets" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { exit 0 }
+          $targetName = "Poma_AI_${tag}_Windows_x64_Setup.exe"
+          $b64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($installer.FullName))
+          $existingSha = gh api "repos/$env:INSTALLERS_REPO/contents/installers/$targetName" --jq '.sha' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $existingSha) {
+            gh api -X PUT "repos/$env:INSTALLERS_REPO/contents/installers/$targetName" `
+              -f message="chore: update Poma AI $tag installer" `
+              -f content="$b64" `
+              -f sha="$existingSha" *> $null
+          } else {
+            gh api -X PUT "repos/$env:INSTALLERS_REPO/contents/installers/$targetName" `
+              -f message="chore: add Poma AI $tag installer" `
+              -f content="$b64" *> $null
+          }
+          Write-Host "Synced $targetName to $env:INSTALLERS_REPO."
+

@@ -146,61 +146,43 @@ impl OllamaProvider {
             }
         }
 
-        // Resolve executable path (on Windows prefer GUI 'ollama app.exe' so zero CMD consoles ever appear)
+        // Always launch Ollama strictly headless (`ollama serve`) in the background with
+        // CREATE_NO_WINDOW (0x08000000) so neither the Ollama GUI window nor any CMD window opens.
         let mut spawned = false;
         let mut last_err = String::new();
 
+        #[allow(unused_mut)]
+        let mut candidates: Vec<String> = vec!["ollama".to_string()];
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
             if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                let gui_app = format!("{local_app}\\Programs\\Ollama\\ollama app.exe");
-                if std::path::Path::new(&gui_app).exists() {
-                    let mut cmd = std::process::Command::new(&gui_app);
-                    cmd.stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .creation_flags(0x08000000); // CREATE_NO_WINDOW
-                    if cmd.spawn().is_ok() {
-                        spawned = true;
-                    }
+                let win_path = format!("{local_app}\\Programs\\Ollama\\ollama.exe");
+                if std::path::Path::new(&win_path).exists() {
+                    candidates.insert(0, win_path);
                 }
             }
         }
 
-        if !spawned {
-            #[allow(unused_mut)]
-            let mut candidates: Vec<String> = vec!["ollama".to_string()];
+        for bin in &candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("serve")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
             #[cfg(target_os = "windows")]
             {
-                if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                    let win_path = format!("{local_app}\\Programs\\Ollama\\ollama.exe");
-                    if std::path::Path::new(&win_path).exists() {
-                        candidates.insert(0, win_path);
-                    }
-                }
+                use std::os::windows::process::CommandExt;
+                // CREATE_NO_WINDOW only (without DETACHED_PROCESS) keeps both ollama.exe and its
+                // child processes completely invisible in the background.
+                cmd.creation_flags(0x08000000);
             }
-
-            for bin in &candidates {
-                let mut cmd = std::process::Command::new(bin);
-                cmd.arg("serve")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    // CREATE_NO_WINDOW only (without DETACHED_PROCESS, which causes child processes to spawn visible consoles)
-                    cmd.creation_flags(0x08000000);
+            match cmd.spawn() {
+                Ok(_child) => {
+                    spawned = true;
+                    break;
                 }
-                match cmd.spawn() {
-                    Ok(_child) => {
-                        spawned = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = e.to_string();
-                    }
+                Err(e) => {
+                    last_err = e.to_string();
                 }
             }
         }

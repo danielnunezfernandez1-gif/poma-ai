@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2] — 2026-12-26
+### Correcciones
+- **Ollama 100% en segundo plano al iniciarlo desde Poma AI**: al pulsar *Ejecutar Ollama* (o desde Poma Auto), ahora arranca directamente el demonio local `ollama.exe serve` con `CREATE_NO_WINDOW` y entrada/salida nula, evitando que se abra tanto la ventana de Ollama Desktop como cualquier consola CMD en pantalla.
+
 ## [0.3.1] — 2026-12-26
 ### Correcciones
 - **Falso positivo de arranque en Poma Optimizer corregido**: en Windows, las aplicaciones deshabilitadas desde el Administrador de tareas permanecen en `HKCU\...\Run` pero marcadas como desactivadas en `Explorer\StartupApproved\Run` y `StartupFolder`. Ahora se cruza dicha clave para contar únicamente las aplicaciones de inicio realmente **activas** y mostrar sus nombres exactos en la evidencia.
