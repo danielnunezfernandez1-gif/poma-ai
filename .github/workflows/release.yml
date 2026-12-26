@@ -1,0 +1,208 @@
+name: Release Poma AI (Signed Windows -> Public Updates Repo)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Notas de la release (opcional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  UPDATES_REPO: danielnunezfernandez1-gif/poma-ai-updates
+
+jobs:
+  publish-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets and updater pubkey
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATES_REPO_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
+          POMA_UPDATER_PUBKEY: ${{ vars.POMA_UPDATER_PUBKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "Falta el secreto TAURI_SIGNING_PRIVATE_KEY en el repositorio privado."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:UPDATES_REPO_TOKEN)) {
+            throw "Falta el secreto UPDATES_REPO_TOKEN (Fine-Grained PAT con permiso Contents: Read & write en $env:UPDATES_REPO)."
+          }
+
+          $confPath = "src-tauri/tauri.conf.json"
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+          $pubkey = if (-not [string]::IsNullOrWhiteSpace($env:POMA_UPDATER_PUBKEY)) {
+            $env:POMA_UPDATER_PUBKEY.Trim()
+          } else {
+            ($conf.plugins.updater.pubkey | Out-String).Trim()
+          }
+
+          if ([string]::IsNullOrWhiteSpace($pubkey) -or $pubkey -like "REPLACE_WITH*" -or $pubkey.Length -lt 40) {
+            throw "Clave pública Minisign no configurada. Sustituye plugins.updater.pubkey en src-tauri/tauri.conf.json o define la variable POMA_UPDATER_PUBKEY."
+          }
+
+          # If POMA_UPDATER_PUBKEY variable is provided, sync it into tauri.conf.json in this ephemeral runner
+          if (-not [string]::IsNullOrWhiteSpace($env:POMA_UPDATER_PUBKEY)) {
+            $conf.plugins.updater.pubkey = $pubkey
+            $conf | ConvertTo-Json -Depth 12 | Set-Content -Path $confPath -Encoding UTF8
+          }
+
+          # Verify tag matches tauri.conf.json version when triggered by a git tag
+          $version = $conf.version.Trim()
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "La etiqueta '$env:GITHUB_REF_NAME' no coincide con la versión '$version' en src-tauri/tauri.conf.json."
+          }
+          Write-Host "Validated release v$version -> https://github.com/$env:UPDATES_REPO"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build and sign Windows NSIS updater bundle
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          POMA_UPDATER_PUBKEY: ${{ vars.POMA_UPDATER_PUBKEY }}
+          POMA_UPDATER_ENDPOINT: https://github.com/danielnunezfernandez1-gif/poma-ai-updates/releases/latest/download/latest.json
+        run: npx tauri build --bundles nsis
+
+      - name: Prepare release assets, generate latest.json and verify URLs
+        id: assets
+        shell: pwsh
+        env:
+          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
+        run: |
+          $conf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = $conf.version.Trim()
+          $tag = "v$version"
+
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $exe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "No se encontró el instalador NSIS *-setup.exe en $nsisDir" }
+
+          $sigPath = "$($exe.FullName).sig"
+          if (-not (Test-Path $sigPath)) {
+            throw "No se encontró la firma .sig ($sigPath). Verifica createUpdaterArtifacts y TAURI_SIGNING_PRIVATE_KEY."
+          }
+
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $assetName = "Poma_AI_${version}_x64-setup.exe"
+          $sigAssetName = "${assetName}.sig"
+          Copy-Item -Path $exe.FullName -Destination (Join-Path $outDir $assetName) -Force
+          Copy-Item -Path $sigPath -Destination (Join-Path $outDir $sigAssetName) -Force
+
+          $signature = (Get-Content -Path $sigPath -Raw).Trim()
+          if ([string]::IsNullOrWhiteSpace($signature)) {
+            throw "El archivo de firma .sig está vacío."
+          }
+
+          $downloadUrl = "https://github.com/$env:UPDATES_REPO/releases/download/$tag/$assetName"
+          $expectedPrefix = "https://github.com/$env:UPDATES_REPO/releases/download/"
+          if (-not $downloadUrl.StartsWith($expectedPrefix)) {
+            throw "URL de artefacto inválida: $downloadUrl"
+          }
+
+          $notes = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) {
+            $env:INPUT_NOTES.Trim()
+          } else {
+            "Actualización de Poma AI v$version. Puedes actualizar directamente desde la pestaña Versión dentro de la aplicación."
+          }
+
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $manifest = [ordered]@{
+            version   = $version
+            notes     = $notes
+            pub_date  = $pubDate
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signature
+                url       = $downloadUrl
+              }
+            }
+          }
+
+          $latestJsonPath = Join-Path $outDir "latest.json"
+          $manifestJson = $manifest | ConvertTo-Json -Depth 6
+          [System.IO.File]::WriteAllText((Resolve-Path $outDir).Path + "\latest.json", $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
+
+          # Validate generated latest.json
+          $check = Get-Content $latestJsonPath -Raw | ConvertFrom-Json
+          if ($check.version -ne $version) { throw "Versión inconsistente en latest.json" }
+          if (-not $check.platforms."windows-x86_64".url.StartsWith($expectedPrefix)) {
+            throw "latest.json no apunta al repositorio público de actualizaciones"
+          }
+          if ([string]::IsNullOrWhiteSpace($check.platforms."windows-x86_64".signature)) {
+            throw "latest.json no contiene firma Minisign"
+          }
+
+          # SHA256SUMS.txt
+          $exeHash = (Get-FileHash (Join-Path $outDir $assetName) -Algorithm SHA256).Hash.ToLower()
+          $sigHash = (Get-FileHash (Join-Path $outDir $sigAssetName) -Algorithm SHA256).Hash.ToLower()
+          $jsonHash = (Get-FileHash $latestJsonPath -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  $assetName"
+            "$sigHash  $sigAssetName"
+            "$jsonHash  latest.json"
+          ) -join "`n" | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding UTF8
+
+          [System.IO.File]::WriteAllText((Resolve-Path $outDir).Path + "\RELEASE_NOTES.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Generated latest.json:"
+          Get-Content $latestJsonPath
+
+      - name: Publish signed release to public updates repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
+        run: |
+          $tag = "${{ steps.assets.outputs.tag }}"
+          $version = "${{ steps.assets.outputs.version }}"
+          $files = @(
+            "release-assets/Poma_AI_${version}_x64-setup.exe",
+            "release-assets/Poma_AI_${version}_x64-setup.exe.sig",
+            "release-assets/latest.json",
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          gh release view $tag --repo $env:UPDATES_REPO *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists in $env:UPDATES_REPO; updating assets..."
+            gh release upload $tag @files --repo $env:UPDATES_REPO --clobber
+            gh release edit $tag --repo $env:UPDATES_REPO --title "Poma AI $tag" --notes-file "release-assets/RELEASE_NOTES.md" --latest
+          } else {
+            Write-Host "Creating release $tag in $env:UPDATES_REPO..."
+            gh release create $tag @files --repo $env:UPDATES_REPO --title "Poma AI $tag" --notes-file "release-assets/RELEASE_NOTES.md" --latest
+          }
