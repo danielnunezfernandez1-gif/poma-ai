@@ -26,13 +26,18 @@ export function OllamaView() {
   } = useApp();
 
   const [ollamaUrl, setOllamaUrl] = useState("http://localhost:11434");
+  const [enableThinking, setEnableThinking] = useState(false);
 
   const loadProvider = useCallback(async () => {
     if (!nativeReady) return;
     try {
-      const providers = await api.listProviders();
+      const [providers, settings] = await Promise.all([
+        api.listProviders(),
+        api.getSettings(),
+      ]);
       const ollama = providers.find((p) => p.id === "ollama-local");
       if (ollama) setOllamaUrl(ollama.base_url);
+      setEnableThinking(settings.enable_model_thinking === "true");
     } catch (err) {
       pushToast("error", formatShortError(err));
     }
@@ -41,6 +46,21 @@ export function OllamaView() {
   useEffect(() => {
     void loadProvider();
   }, [loadProvider]);
+
+  const handleToggleThinking = async (next: boolean) => {
+    setEnableThinking(next);
+    try {
+      await api.setSetting("enable_model_thinking", String(next));
+      pushToast(
+        "success",
+        next
+          ? "Pensamiento profundo activado (más lento en modelos Qwen3 / DeepSeek-R1)."
+          : "Pensamiento profundo desactivado: respuestas y herramientas mucho más rápidas."
+      );
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
 
   const handleSaveOllamaUrl = async () => {
     try {
@@ -137,6 +157,24 @@ export function OllamaView() {
             <ExternalLink className="h-3 w-3" />
           </button>
         </div>
+
+        <label className="flex items-start gap-2.5 rounded-lg border border-emerald-500/15 bg-obsidian-950/70 px-3 py-2.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={enableThinking}
+            disabled={!nativeReady}
+            onChange={(e) => void handleToggleThinking(e.target.checked)}
+            className="mt-0.5 accent-emerald-500"
+          />
+          <div className="space-y-0.5">
+            <div className="text-xs font-medium text-mist-100">
+              Modo pensamiento profundo (Qwen3 / DeepSeek-R1)
+            </div>
+            <div className="text-2xs text-mist-400">
+              Desactivado por defecto para acelerar drásticamente el chat y las operaciones con archivos (`think: false`). Actívalo solo si necesitas razonamiento paso a paso extenso.
+            </div>
+          </div>
+        </label>
 
         {ollamaStatus?.error && (
           <div className="rounded-lg border border-amber-500/25 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">

@@ -205,6 +205,8 @@ export interface PendingAuthorization {
   created_at: string;
   expires_at: string;
   approved: boolean;
+  folder_ids?: string[];
+  allow_session_remember?: boolean;
 }
 
 export interface AiWriteRequestEvent {
@@ -216,11 +218,39 @@ export interface AiWriteRequestEvent {
 
 export interface AiActionRequestEvent {
   conversation_id: string;
-  kind: "write" | "mkdir" | "move" | "delete";
+  kind: "write" | "mkdir" | "move" | "delete" | "batch_move" | "batch_copy";
   file_path: string;
   destination_path?: string | null;
+  sources?: string[] | null;
+  create_destination_dir?: boolean | null;
   content?: string | null;
   auth: PendingAuthorization;
+}
+
+export interface ChatExecutionTrace {
+  conversation_id: string;
+  model_id: string;
+  capability_check_ms: number;
+  prompt_build_ms: number;
+  model_tool_call_ms: number;
+  authorization_ms: number;
+  execution_ms: number;
+  tool_return_ms: number;
+  model_followup_ms: number;
+  total_ms: number;
+  llm_calls: number;
+  retries: number;
+  thinking_chars: number;
+  tools_used: string[];
+  files_processed: number;
+  batched: boolean;
+  scope_grant_reused: boolean;
+  think_suppressed: boolean;
+  kv_cache_preserved: boolean;
+  short_circuited_final_llm: boolean;
+  system_prompt_chars: number;
+  history_messages_sent: number;
+  pending_user_confirmations?: number;
 }
 
 export interface ToolPermission {

@@ -64,7 +64,7 @@ interface AppContextValue {
   dismissToast: (id: string) => void;
   guardianPrompt: GuardianPromptState | null;
   confirmWithGuardian: (auth: PendingAuthorization) => Promise<boolean>;
-  resolveGuardianPrompt: (approved: boolean) => Promise<void>;
+  resolveGuardianPrompt: (approved: boolean, rememberForFolder?: boolean) => Promise<void>;
   // Global persistent state
   activeGenerations: Record<string, ActiveGeneration>;
   beginGeneration: (conversationId: string, model: string) => void;
@@ -289,13 +289,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const resolveGuardianPrompt = useCallback(
-    async (approved: boolean) => {
+    async (approved: boolean, rememberForFolder = false) => {
       if (!guardianPrompt) return;
       const { auth, resolve } = guardianPrompt;
       setGuardianQueue((prev) => prev.slice(1));
       try {
         if (approved) {
-          await api.approveAuthorization(auth.id, auth.operation_hash);
+          await api.approveAuthorization(auth.id, auth.operation_hash, rememberForFolder);
           resolve(true);
         } else {
           await api.denyAuthorization(auth.id);
@@ -469,6 +469,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           } else if (ev.kind === "move" && ev.destination_path) {
             await api.executeMoveFile(ev.auth.id, ev.file_path, ev.destination_path);
             pushToast("success", `Movido/renombrado: ${ev.file_path} → ${ev.destination_path}`);
+          } else if (ev.kind === "batch_move" && ev.destination_path && ev.sources?.length) {
+            await api.executeBatchMove(
+              ev.auth.id,
+              ev.sources,
+              ev.destination_path,
+              Boolean(ev.create_destination_dir)
+            );
+            pushToast("success", `${ev.sources.length} archivo(s) movido(s) a ${ev.destination_path}`);
+          } else if (ev.kind === "batch_copy" && ev.destination_path && ev.sources?.length) {
+            await api.executeBatchCopy(
+              ev.auth.id,
+              ev.sources,
+              ev.destination_path,
+              Boolean(ev.create_destination_dir)
+            );
+            pushToast("success", `${ev.sources.length} archivo(s) copiado(s) a ${ev.destination_path}`);
           } else if (ev.kind === "delete") {
             await api.executeDeleteFile(ev.auth.id, ev.file_path);
             pushToast("success", `Archivo eliminado (con copia recuperable): ${ev.file_path}`);

@@ -110,6 +110,12 @@ pub struct ChatStreamResult {
     pub tool_calls: Vec<ToolCall>,
     pub eval_count: Option<i64>,
     pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub thinking_chars: usize,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub think_suppressed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +135,10 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_alive: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +162,17 @@ pub trait AIProvider: Send + Sync {
     fn list_models(&self) -> BoxFuture<'_, PomaResult<Vec<ModelInfo>>>;
     fn model_supports_tools(&self, _model: &str) -> BoxFuture<'_, bool> {
         Box::pin(async { false })
+    }
+    fn get_model_capabilities(&self, model: &str) -> BoxFuture<'_, ModelCapabilities> {
+        let model_name = model.to_string();
+        Box::pin(async move {
+            let tools = self.model_supports_tools(&model_name).await;
+            ModelCapabilities {
+                tools,
+                completion: true,
+                ..Default::default()
+            }
+        })
     }
     fn stream_chat(
         &self,

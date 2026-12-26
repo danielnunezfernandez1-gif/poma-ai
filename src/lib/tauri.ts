@@ -170,15 +170,44 @@ export const api = {
     call<void>("execute_create_directory", { authId, dirPath }),
   executeMoveFile: (authId: string, srcPath: string, dstPath: string) =>
     call<string | null>("execute_move_file", { authId, srcPath, dstPath }),
+  executeBatchMove: (
+    authId: string,
+    sources: string[],
+    destinationDir: string,
+    createDestinationDir = false
+  ) =>
+    call<unknown>("execute_batch_move", {
+      authId,
+      sources,
+      destinationDir,
+      createDestinationDir,
+    }),
+  executeBatchCopy: (
+    authId: string,
+    sources: string[],
+    destinationDir: string,
+    createDestinationDir = false
+  ) =>
+    call<unknown>("execute_batch_copy", {
+      authId,
+      sources,
+      destinationDir,
+      createDestinationDir,
+    }),
 
   listToolPermissions: () => call<ToolPermission[]>("list_tool_permissions"),
   setToolPermission: (toolName: string, mode: "ask" | "allow" | "deny") =>
     call<void>("set_tool_permission", { toolName, mode }),
   listPendingAuthorizations: () => call<PendingAuthorization[]>("list_pending_authorizations"),
-  approveAuthorization: (authId: string, operationHash: string) =>
-    call<PendingAuthorization>("approve_authorization", { authId, operationHash }),
+  approveAuthorization: (authId: string, operationHash: string, rememberForFolder = false) =>
+    call<PendingAuthorization>("approve_authorization", {
+      authId,
+      operationHash,
+      rememberForFolder,
+    }),
   denyAuthorization: (authId: string) => call<void>("deny_authorization", { authId }),
   listAuditLogs: (limit = 150) => call<AuditLogEntry[]>("list_audit_logs", { limit }),
+  listTelemetryLogs: (limit = 100) => call<AuditLogEntry[]>("list_telemetry_logs", { limit }),
   listBackups: (limit = 100) => call<BackupRecord[]>("list_backups", { limit }),
   restoreBackup: (backupId: string) => call<BackupRecord>("restore_backup", { backupId }),
 

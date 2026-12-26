@@ -5,14 +5,17 @@ import { useApp } from "../store/appStore";
 export function GuardianModal() {
   const { guardianPrompt, resolveGuardianPrompt } = useApp();
   const [confirmChecked, setConfirmChecked] = useState(false);
+  const [rememberFolder, setRememberFolder] = useState(true);
 
   useEffect(() => {
     setConfirmChecked(false);
-  }, [guardianPrompt?.auth.id]);
+    setRememberFolder(Boolean(guardianPrompt?.auth.allow_session_remember));
+  }, [guardianPrompt?.auth.id, guardianPrompt?.auth.allow_session_remember]);
 
   if (!guardianPrompt) return null;
   const { auth } = guardianPrompt;
   const isHighRisk = auth.requires_enhanced_confirm;
+  const canRemember = !isHighRisk && Boolean(auth.allow_session_remember);
 
   const riskBadge =
     auth.risk_level === "critical" || auth.risk_level === "high"
@@ -101,7 +104,7 @@ export function GuardianModal() {
 
           {auth.diff_preview && auth.diff_preview.trim().length > 0 && (
             <div className="space-y-1.5">
-              <div className="text-xs font-medium text-mist-300">Vista previa de cambios (diff)</div>
+              <div className="text-xs font-medium text-mist-300">Vista previa de cambios / archivos</div>
               <pre className="max-h-56 overflow-auto rounded-lg border border-emerald-500/15 bg-obsidian-950 p-3 font-mono text-[11px] leading-relaxed">
                 {auth.diff_preview.split("\n").map((line, i) => {
                   const cls = line.startsWith("+") && !line.startsWith("+++")
@@ -119,6 +122,20 @@ export function GuardianModal() {
                 })}
               </pre>
             </div>
+          )}
+
+          {canRemember && (
+            <label className="flex items-start gap-2.5 rounded-lg border border-emerald-500/20 bg-emerald-950/20 p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rememberFolder}
+                onChange={(e) => setRememberFolder(e.target.checked)}
+                className="mt-0.5 accent-emerald-500"
+              />
+              <span className="text-xs text-emerald-200">
+                Recordar autorización para esta carpeta durante 15 min (evita confirmaciones repetidas por archivo; nunca aplica a eliminaciones).
+              </span>
+            </label>
           )}
 
           {isHighRisk && (
@@ -152,7 +169,7 @@ export function GuardianModal() {
             <button
               type="button"
               disabled={isHighRisk && !confirmChecked}
-              onClick={() => void resolveGuardianPrompt(true)}
+              onClick={() => void resolveGuardianPrompt(true, canRemember && rememberFolder)}
               className={isHighRisk ? "poma-btn-danger" : "poma-btn-primary"}
             >
               {isHighRisk ? "Autorizar operación" : "Aprobar y ejecutar"}

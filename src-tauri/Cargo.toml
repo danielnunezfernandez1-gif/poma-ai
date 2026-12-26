@@ -1,6 +1,6 @@
 [package]
 name = "poma-ai"
-version = "0.4.2"
+version = "0.4.3"
 description = "Poma AI — Lightweight desktop AI assistant and intelligent PC control center"
 authors = ["Poma AI Team"]
 edition = "2021"

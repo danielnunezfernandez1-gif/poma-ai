@@ -42,6 +42,22 @@ pub struct ProjectAnalysis {
     pub manifests: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchFileItem {
+    pub source_path: String,
+    pub destination_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchFileResult {
+    pub operation: String,
+    pub processed: Vec<BatchFileItem>,
+    pub created_destination_dir: Option<String>,
+    pub backup_ids: Vec<String>,
+    pub validation_ms: u64,
+    pub execution_ms: u64,
+}
+
 pub struct FilesService {
     db: Arc<Database>,
     guardian: Arc<GuardianEngine>,
@@ -84,6 +100,7 @@ impl FilesService {
 
     pub fn remove_authorized_folder(&self, id: &str) -> PomaResult<()> {
         self.db.remove_authorized_folder(id)?;
+        self.guardian.revoke_folder_scopes(id);
         self.guardian.record_execution(
             "files.policy",
             "revoke_folder",
@@ -297,7 +314,7 @@ impl FilesService {
         new_content: &str,
     ) -> PomaResult<PendingAuthorization> {
         let authorized = self.db.list_authorized_folders()?;
-        let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
+        let (canon, folder) = resolve_authorized_path(file_path, &authorized, true)?;
         let exists = canon.exists();
         let (action, old_content, consequences, risk) = if exists {
             let old = std::fs::read_to_string(&canon).unwrap_or_default();
@@ -326,7 +343,7 @@ impl FilesService {
             .header("actual", "propuesto")
             .to_string();
 
-        let canon_str = canon.to_string_lossy().into_owned();
+        let canon_str = clean_display_path(&canon);
         let params_json = serde_json::json!({ "content": new_content }).to_string();
         let summary = if exists {
             format!("Modificar archivo {}", canon.file_name().unwrap_or_default().to_string_lossy())
@@ -334,7 +351,7 @@ impl FilesService {
             format!("Crear archivo {}", canon.file_name().unwrap_or_default().to_string_lossy())
         };
 
-        self.guardian.request_authorization(
+        self.guardian.request_authorization_with_scope(
             "files.write",
             action,
             &canon_str,
@@ -343,6 +360,8 @@ impl FilesService {
             Some(diff),
             risk,
             params_json,
+            vec![folder.id],
+            true,
         )
     }
 
@@ -356,7 +375,7 @@ impl FilesService {
         let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
         let exists = canon.exists();
         let action = if exists { "edit" } else { "create" };
-        let canon_str = canon.to_string_lossy().into_owned();
+        let canon_str = clean_display_path(&canon);
         let params_json = serde_json::json!({ "content": new_content }).to_string();
 
         let op_hash = self
@@ -393,10 +412,11 @@ impl FilesService {
         if !canon.exists() || !canon.is_file() {
             return Err(PomaError::NotFound("El archivo no existe o no es un archivo regular".into()));
         }
-        let canon_str = canon.to_string_lossy().into_owned();
+        let canon_str = clean_display_path(&canon);
         let params_json = serde_json::json!({ "delete": true }).to_string();
 
-        self.guardian.request_authorization(
+        // Destructive deletes NEVER permit reusable session grants (`allow_session_remember = false`).
+        self.guardian.request_authorization_with_scope(
             "files.delete",
             "delete",
             &canon_str,
@@ -408,13 +428,15 @@ impl FilesService {
             None,
             RiskLevel::High,
             params_json,
+            Vec::new(),
+            false,
         )
     }
 
     pub fn execute_delete_file(&self, auth_id: &str, file_path: &str) -> PomaResult<String> {
         let authorized = self.db.list_authorized_folders()?;
         let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
-        let canon_str = canon.to_string_lossy().into_owned();
+        let canon_str = clean_display_path(&canon);
         let params_json = serde_json::json!({ "delete": true }).to_string();
 
         let op_hash = self
@@ -439,7 +461,7 @@ impl FilesService {
 
     pub fn request_create_directory(&self, dir_path: &str) -> PomaResult<PendingAuthorization> {
         let authorized = self.db.list_authorized_folders()?;
-        let (canon, _) = resolve_authorized_path(dir_path, &authorized, true)?;
+        let (canon, folder) = resolve_authorized_path(dir_path, &authorized, true)?;
         let canon_str = clean_display_path(&canon);
         let params_json = serde_json::json!({ "mkdir": true, "path": canon_str }).to_string();
         let name = canon
@@ -448,7 +470,7 @@ impl FilesService {
             .to_string_lossy()
             .to_string();
 
-        self.guardian.request_authorization(
+        self.guardian.request_authorization_with_scope(
             "files.write",
             "mkdir",
             &canon_str,
@@ -457,6 +479,8 @@ impl FilesService {
             None,
             RiskLevel::Low,
             params_json,
+            vec![folder.id],
+            true,
         )
     }
 
@@ -490,8 +514,8 @@ impl FilesService {
         dst_path: &str,
     ) -> PomaResult<PendingAuthorization> {
         let authorized = self.db.list_authorized_folders()?;
-        let (src_canon, _) = resolve_authorized_path(src_path, &authorized, true)?;
-        let (dst_canon, _) = resolve_authorized_path(dst_path, &authorized, true)?;
+        let (src_canon, src_folder) = resolve_authorized_path(src_path, &authorized, true)?;
+        let (dst_canon, dst_folder) = resolve_authorized_path(dst_path, &authorized, true)?;
         if !src_canon.exists() {
             return Err(PomaError::NotFound(format!(
                 "El origen no existe: {}",
@@ -508,8 +532,12 @@ impl FilesService {
         if dst_canon.exists() && dst_canon.is_file() {
             consequences.push("El destino ya existe; se creará una copia de seguridad SHA-256 antes de sobrescribirlo.".into());
         }
+        let mut folder_ids = vec![src_folder.id];
+        if !folder_ids.contains(&dst_folder.id) {
+            folder_ids.push(dst_folder.id);
+        }
 
-        self.guardian.request_authorization(
+        self.guardian.request_authorization_with_scope(
             "files.move",
             "move",
             &dst_str,
@@ -522,6 +550,8 @@ impl FilesService {
             None,
             RiskLevel::Medium,
             params_json,
+            folder_ids,
+            true,
         )
     }
 
@@ -553,7 +583,6 @@ impl FilesService {
         }
 
         if let Err(_rename_err) = std::fs::rename(&src_canon, &dst_canon) {
-            // Fallback across volumes/filesystems for regular files
             if src_canon.is_file() {
                 std::fs::copy(&src_canon, &dst_canon)?;
                 std::fs::remove_file(&src_canon)?;
@@ -575,6 +604,371 @@ impl FilesService {
             backup_id.as_deref(),
         );
         Ok(backup_id)
+    }
+
+    /// Validates an entire batch atomically against ONE snapshot of authorized folders.
+    /// Rejects the whole batch before touching disk if any single source or destination fails security checks.
+    fn validate_batch_pairs(
+        &self,
+        sources: &[String],
+        destination_dir: &str,
+        create_destination_dir: bool,
+    ) -> PomaResult<(Vec<(std::path::PathBuf, std::path::PathBuf)>, std::path::PathBuf, Vec<String>, u64)> {
+        let t0 = std::time::Instant::now();
+        if sources.is_empty() {
+            return Err(PomaError::Validation("Debes indicar al menos un archivo.".into()));
+        }
+        let authorized = self.db.list_authorized_folders()?;
+        let (dst_dir_canon, dst_dir_folder) =
+            resolve_authorized_path(destination_dir, &authorized, true)?;
+
+        if dst_dir_canon.exists() && !dst_dir_canon.is_dir() {
+            return Err(PomaError::Validation(format!(
+                "La ruta destino no es una carpeta: {}",
+                clean_display_path(&dst_dir_canon)
+            )));
+        }
+        if !dst_dir_canon.exists() && !create_destination_dir {
+            return Err(PomaError::NotFound(format!(
+                "La carpeta destino no existe: {}. Indica create_destination_dir=true para crearla.",
+                clean_display_path(&dst_dir_canon)
+            )));
+        }
+
+        let mut folder_ids = vec![dst_dir_folder.id];
+        let mut pairs = Vec::with_capacity(sources.len());
+        let mut seen_dst = std::collections::HashSet::new();
+
+        for raw_src in sources {
+            let (src_canon, src_folder) = resolve_authorized_path(raw_src, &authorized, true)?;
+            if !src_canon.exists() {
+                return Err(PomaError::NotFound(format!(
+                    "El archivo de origen no existe: {}",
+                    clean_display_path(&src_canon)
+                )));
+            }
+            let file_name = src_canon
+                .file_name()
+                .ok_or_else(|| PomaError::Validation("Nombre de archivo inválido en el lote.".into()))?;
+            let dst_candidate = dst_dir_canon.join(file_name);
+            let dst_candidate_str = clean_display_path(&dst_candidate);
+            let (dst_canon, dst_folder) =
+                resolve_authorized_path(&dst_candidate_str, &authorized, true)?;
+
+            if !seen_dst.insert(clean_display_path(&dst_canon).to_lowercase()) {
+                return Err(PomaError::Validation(format!(
+                    "Colisión de destino en el lote: {}",
+                    clean_display_path(&dst_canon)
+                )));
+            }
+            if !folder_ids.contains(&src_folder.id) {
+                folder_ids.push(src_folder.id);
+            }
+            if !folder_ids.contains(&dst_folder.id) {
+                folder_ids.push(dst_folder.id);
+            }
+            pairs.push((src_canon, dst_canon));
+        }
+
+        Ok((pairs, dst_dir_canon, folder_ids, t0.elapsed().as_millis() as u64))
+    }
+
+    pub fn request_batch_move(
+        &self,
+        sources: &[String],
+        destination_dir: &str,
+        create_destination_dir: bool,
+    ) -> PomaResult<PendingAuthorization> {
+        let (pairs, dst_dir_canon, folder_ids, _val_ms) =
+            self.validate_batch_pairs(sources, destination_dir, create_destination_dir)?;
+        let dst_dir_str = clean_display_path(&dst_dir_canon);
+        let items: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|(s, d)| serde_json::json!({ "src": clean_display_path(s), "dst": clean_display_path(d) }))
+            .collect();
+        let params_json = serde_json::json!({
+            "batch": "move",
+            "create_destination_dir": create_destination_dir,
+            "destination_dir": dst_dir_str,
+            "items": items,
+        })
+        .to_string();
+
+        let mut consequences = vec![format!(
+            "Se moverán {} archivo(s) hacia '{}'.",
+            pairs.len(),
+            dst_dir_str
+        )];
+        if create_destination_dir && !dst_dir_canon.exists() {
+            consequences.push(format!("Se creará primero la carpeta destino '{}'.", dst_dir_str));
+        }
+        let overwrites = pairs.iter().filter(|(_, d)| d.exists() && d.is_file()).count();
+        if overwrites > 0 {
+            consequences.push(format!(
+                "{overwrites} archivo(s) ya existen en destino; se creará copia SHA-256 antes de sobrescribir."
+            ));
+        }
+
+        let preview = pairs
+            .iter()
+            .map(|(s, d)| format!("{} → {}", clean_display_path(s), clean_display_path(d)))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        self.guardian.request_authorization_with_scope(
+            "files.move",
+            "batch_move",
+            &dst_dir_str,
+            &format!("Mover {} archivo(s) a {}", pairs.len(), dst_dir_canon.file_name().unwrap_or_default().to_string_lossy()),
+            consequences,
+            Some(preview),
+            RiskLevel::Medium,
+            params_json,
+            folder_ids,
+            true,
+        )
+    }
+
+    pub fn execute_batch_move(
+        &self,
+        auth_id: &str,
+        sources: &[String],
+        destination_dir: &str,
+        create_destination_dir: bool,
+    ) -> PomaResult<BatchFileResult> {
+        let (pairs, dst_dir_canon, _folder_ids, validation_ms) =
+            self.validate_batch_pairs(sources, destination_dir, create_destination_dir)?;
+        let dst_dir_str = clean_display_path(&dst_dir_canon);
+        let items: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|(s, d)| serde_json::json!({ "src": clean_display_path(s), "dst": clean_display_path(d) }))
+            .collect();
+        let params_json = serde_json::json!({
+            "batch": "move",
+            "create_destination_dir": create_destination_dir,
+            "destination_dir": dst_dir_str,
+            "items": items,
+        })
+        .to_string();
+
+        let op_hash = self
+            .guardian
+            .consume_authorization(auth_id, "files.move", "batch_move", &dst_dir_str, &params_json)?;
+
+        let t_exec = std::time::Instant::now();
+        let mut created_dir: Option<String> = None;
+        if create_destination_dir && !dst_dir_canon.exists() {
+            std::fs::create_dir_all(&dst_dir_canon)?;
+            created_dir = Some(dst_dir_str.clone());
+        }
+
+        let mut backup_ids = Vec::new();
+        let mut processed = Vec::with_capacity(pairs.len());
+        for (src_canon, dst_canon) in &pairs {
+            if src_canon == dst_canon {
+                processed.push(BatchFileItem {
+                    source_path: clean_display_path(src_canon),
+                    destination_path: clean_display_path(dst_canon),
+                });
+                continue;
+            }
+            if dst_canon.exists() && dst_canon.is_file() {
+                backup_ids.push(self.guardian.create_backup(dst_canon, None)?.id);
+            }
+            if let Err(_rename_err) = std::fs::rename(src_canon, dst_canon) {
+                if src_canon.is_file() {
+                    std::fs::copy(src_canon, dst_canon)?;
+                    std::fs::remove_file(src_canon)?;
+                } else {
+                    return Err(PomaError::Io(
+                        "No se pudo mover el directorio (posible cruce de unidad).".into(),
+                    ));
+                }
+            }
+            processed.push(BatchFileItem {
+                source_path: clean_display_path(src_canon),
+                destination_path: clean_display_path(dst_canon),
+            });
+        }
+        let execution_ms = t_exec.elapsed().as_millis() as u64;
+
+        let detail = serde_json::json!({
+            "count": processed.len(),
+            "created_destination_dir": created_dir,
+            "validation_ms": validation_ms,
+            "execution_ms": execution_ms,
+            "items": processed,
+        })
+        .to_string();
+
+        let _ = self.db.insert_audit(
+            "user",
+            "files.move",
+            "batch_move",
+            Some(&dst_dir_str),
+            &op_hash,
+            RiskLevel::Medium.as_str(),
+            "executed",
+            &format!(
+                "Lote movido: {} archivo(s) → {dst_dir_str} ({execution_ms} ms)",
+                processed.len()
+            ),
+            Some(&detail),
+            backup_ids.first().map(String::as_str),
+        );
+
+        Ok(BatchFileResult {
+            operation: "batch_move".into(),
+            processed,
+            created_destination_dir: created_dir,
+            backup_ids,
+            validation_ms,
+            execution_ms,
+        })
+    }
+
+    pub fn request_batch_copy(
+        &self,
+        sources: &[String],
+        destination_dir: &str,
+        create_destination_dir: bool,
+    ) -> PomaResult<PendingAuthorization> {
+        let (pairs, dst_dir_canon, folder_ids, _val_ms) =
+            self.validate_batch_pairs(sources, destination_dir, create_destination_dir)?;
+        let dst_dir_str = clean_display_path(&dst_dir_canon);
+        let items: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|(s, d)| serde_json::json!({ "src": clean_display_path(s), "dst": clean_display_path(d) }))
+            .collect();
+        let params_json = serde_json::json!({
+            "batch": "copy",
+            "create_destination_dir": create_destination_dir,
+            "destination_dir": dst_dir_str,
+            "items": items,
+        })
+        .to_string();
+
+        let mut consequences = vec![format!(
+            "Se copiarán {} archivo(s) hacia '{}' (los originales se conservan).",
+            pairs.len(),
+            dst_dir_str
+        )];
+        if create_destination_dir && !dst_dir_canon.exists() {
+            consequences.push(format!("Se creará primero la carpeta destino '{}'.", dst_dir_str));
+        }
+        let overwrites = pairs.iter().filter(|(_, d)| d.exists() && d.is_file()).count();
+        if overwrites > 0 {
+            consequences.push(format!(
+                "{overwrites} archivo(s) ya existen en destino; se creará copia SHA-256 antes de sobrescribir."
+            ));
+        }
+
+        let preview = pairs
+            .iter()
+            .map(|(s, d)| format!("{} ⇢ {}", clean_display_path(s), clean_display_path(d)))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        self.guardian.request_authorization_with_scope(
+            "files.write",
+            "batch_copy",
+            &dst_dir_str,
+            &format!("Copiar {} archivo(s) a {}", pairs.len(), dst_dir_canon.file_name().unwrap_or_default().to_string_lossy()),
+            consequences,
+            Some(preview),
+            RiskLevel::Low,
+            params_json,
+            folder_ids,
+            true,
+        )
+    }
+
+    pub fn execute_batch_copy(
+        &self,
+        auth_id: &str,
+        sources: &[String],
+        destination_dir: &str,
+        create_destination_dir: bool,
+    ) -> PomaResult<BatchFileResult> {
+        let (pairs, dst_dir_canon, _folder_ids, validation_ms) =
+            self.validate_batch_pairs(sources, destination_dir, create_destination_dir)?;
+        let dst_dir_str = clean_display_path(&dst_dir_canon);
+        let items: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|(s, d)| serde_json::json!({ "src": clean_display_path(s), "dst": clean_display_path(d) }))
+            .collect();
+        let params_json = serde_json::json!({
+            "batch": "copy",
+            "create_destination_dir": create_destination_dir,
+            "destination_dir": dst_dir_str,
+            "items": items,
+        })
+        .to_string();
+
+        let op_hash = self
+            .guardian
+            .consume_authorization(auth_id, "files.write", "batch_copy", &dst_dir_str, &params_json)?;
+
+        let t_exec = std::time::Instant::now();
+        let mut created_dir: Option<String> = None;
+        if create_destination_dir && !dst_dir_canon.exists() {
+            std::fs::create_dir_all(&dst_dir_canon)?;
+            created_dir = Some(dst_dir_str.clone());
+        }
+
+        let mut backup_ids = Vec::new();
+        let mut processed = Vec::with_capacity(pairs.len());
+        for (src_canon, dst_canon) in &pairs {
+            if !src_canon.is_file() {
+                return Err(PomaError::Validation(format!(
+                    "La copia agrupada solo admite archivos regulares: {}",
+                    clean_display_path(src_canon)
+                )));
+            }
+            if dst_canon.exists() && dst_canon.is_file() {
+                backup_ids.push(self.guardian.create_backup(dst_canon, None)?.id);
+            }
+            std::fs::copy(src_canon, dst_canon)?;
+            processed.push(BatchFileItem {
+                source_path: clean_display_path(src_canon),
+                destination_path: clean_display_path(dst_canon),
+            });
+        }
+        let execution_ms = t_exec.elapsed().as_millis() as u64;
+
+        let detail = serde_json::json!({
+            "count": processed.len(),
+            "created_destination_dir": created_dir,
+            "validation_ms": validation_ms,
+            "execution_ms": execution_ms,
+            "items": processed,
+        })
+        .to_string();
+
+        let _ = self.db.insert_audit(
+            "user",
+            "files.write",
+            "batch_copy",
+            Some(&dst_dir_str),
+            &op_hash,
+            RiskLevel::Low.as_str(),
+            "executed",
+            &format!(
+                "Lote copiado: {} archivo(s) → {dst_dir_str} ({execution_ms} ms)",
+                processed.len()
+            ),
+            Some(&detail),
+            backup_ids.first().map(String::as_str),
+        );
+
+        Ok(BatchFileResult {
+            operation: "batch_copy".into(),
+            processed,
+            created_destination_dir: created_dir,
+            backup_ids,
+            validation_ms,
+            execution_ms,
+        })
     }
 }
 

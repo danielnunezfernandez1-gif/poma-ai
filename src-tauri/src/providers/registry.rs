@@ -18,16 +18,20 @@ pub struct ExternalProviderDescriptor {
 
 pub struct ProviderRegistry {
     db: Arc<Database>,
+    cache: std::sync::Mutex<std::collections::HashMap<String, (String, Arc<dyn AIProvider>)>>,
 }
 
 impl ProviderRegistry {
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self {
+            db,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
-    pub fn build_provider(&self, cfg: &ProviderConfig) -> PomaResult<Box<dyn AIProvider>> {
+    pub fn build_provider(&self, cfg: &ProviderConfig) -> PomaResult<Arc<dyn AIProvider>> {
         match cfg.kind.as_str() {
-            "ollama" => Ok(Box::new(OllamaProvider::new(
+            "ollama" => Ok(Arc::new(OllamaProvider::new(
                 cfg.id.clone(),
                 cfg.name.clone(),
                 cfg.base_url.clone(),
@@ -38,12 +42,23 @@ impl ProviderRegistry {
         }
     }
 
-    pub fn get_provider(&self, id: &str) -> PomaResult<Box<dyn AIProvider>> {
+    pub fn get_provider(&self, id: &str) -> PomaResult<Arc<dyn AIProvider>> {
         let cfg = self
             .db
             .get_provider(id)?
             .ok_or_else(|| PomaError::NotFound(format!("Proveedor '{id}' no encontrado")))?;
-        self.build_provider(&cfg)
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((cached_url, cached_provider)) = guard.get(id) {
+                if cached_url == &cfg.base_url {
+                    return Ok(cached_provider.clone());
+                }
+            }
+        }
+        let built = self.build_provider(&cfg)?;
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(id.to_string(), (cfg.base_url.clone(), built.clone()));
+        }
+        Ok(built)
     }
 
     pub fn list_configs(&self) -> PomaResult<Vec<ProviderConfig>> {

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.3] — 2026-12-26
+### Optimización de rendimiento de herramientas, Ollama y Poma Guardian
+- **Operaciones agrupadas atómicas (`move_files` y `copy_files`)**: mueve o copia 1 o varios archivos (y crea la carpeta destino con `create_destination_dir`) en una sola llamada, una sola validación de seguridad y un único modal de Poma Guardian.
+- **Agrupación automática (*coalescing*)**: si el modelo emite `create_directory` junto a varios `move_file` o `copy_file` hacia la misma carpeta destino en una ronda, Poma AI los agrupa automáticamente en un único lote (multiplataforma `\` y `/`).
+- **Permisos temporales acotados por carpeta (15 min)**: nueva casilla opcional en Poma Guardian para recordar autorizaciones no destructivas (`files.move`, `files.write`) en esa carpeta sin repetir preguntas por archivo. Se revocan al quitar la carpeta o cambiar el permiso, y **nunca** aplican a eliminaciones (`files.delete`).
+- **Pensamiento extendido desactivado por defecto (`think: false`)**: los modelos de razonamiento como `qwen3:8b`, `deepseek-r1`, `qwq` o `gpt-oss` ya no consumen minutos en razonamiento oculto durante llamadas de herramientas; incluye interruptor opcional *Modo pensamiento profundo* en **Proveedor local**, *fallback* HTTP 400 automático y limpieza de etiquetas vacías `<think></think>`.
+- **Caché de Ollama y conservación de KV-Cache**: reutilización del pool HTTP keep-alive, caché de `/api/show` (TTL 5 min), `keep_alive: "10m"`, `read_timeout: 120s`, conservación de `tools` entre rondas y eliminación de la ronda final redundante cuando la operación ya terminó o quedó enviada a Poma Guardian.
+- **Prompts y esquemas compactos**: `-53%` en `DEFAULT_SYSTEM_PROMPT`, `-21%` en esquemas `tools` (añadiendo además `move_files` y `copy_files`) e historial acotado a los últimos 20 mensajes.
+- **Diagnósticos de rendimiento internos**: nueva pestaña **Historial → Diagnósticos de rendimiento** con desglose por etapa (`LLM llamada`, `Autorización`, `Ejecución disco`, `Retorno / final`, `Llamadas / Reintentos`, `Archivos / Prompt` y confirmaciones pendientes) sin ensuciar el chat.
+
 ## [0.4.2] — 2026-12-26
 ### Correcciones críticas de Poma Guardian y herramientas de archivo
 - **Tool Calling nativo en Ollama (`/api/chat` `tools` y `tool_calls`)**: Poma AI ahora envía herramientas reales (`list_directory`, `read_file`, `write_file`, `create_directory`, `move_file`, `delete_file` y `request_folder_access`) a los modelos compatibles, con bucle agéntico de hasta 5 rondas y *fallback* automático transparente (HTTP 400) para modelos pequeños sin soporte nativo de herramientas.

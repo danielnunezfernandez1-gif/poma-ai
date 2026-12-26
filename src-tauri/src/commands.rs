@@ -390,6 +390,62 @@ pub fn execute_move_file(
     state.files.execute_move_file(&auth_id, &src_path, &dst_path)
 }
 
+#[tauri::command]
+pub fn request_batch_move(
+    state: State<'_, AppState>,
+    sources: Vec<String>,
+    destination_dir: String,
+    create_destination_dir: Option<bool>,
+) -> PomaResult<PendingAuthorization> {
+    state
+        .files
+        .request_batch_move(&sources, &destination_dir, create_destination_dir.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn execute_batch_move(
+    state: State<'_, AppState>,
+    auth_id: String,
+    sources: Vec<String>,
+    destination_dir: String,
+    create_destination_dir: Option<bool>,
+) -> PomaResult<crate::files::BatchFileResult> {
+    state.files.execute_batch_move(
+        &auth_id,
+        &sources,
+        &destination_dir,
+        create_destination_dir.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn request_batch_copy(
+    state: State<'_, AppState>,
+    sources: Vec<String>,
+    destination_dir: String,
+    create_destination_dir: Option<bool>,
+) -> PomaResult<PendingAuthorization> {
+    state
+        .files
+        .request_batch_copy(&sources, &destination_dir, create_destination_dir.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn execute_batch_copy(
+    state: State<'_, AppState>,
+    auth_id: String,
+    sources: Vec<String>,
+    destination_dir: String,
+    create_destination_dir: Option<bool>,
+) -> PomaResult<crate::files::BatchFileResult> {
+    state.files.execute_batch_copy(
+        &auth_id,
+        &sources,
+        &destination_dir,
+        create_destination_dir.unwrap_or(false),
+    )
+}
+
 // --- Poma Guardian ---
 #[tauri::command]
 pub fn list_tool_permissions(state: State<'_, AppState>) -> PomaResult<Vec<ToolPermission>> {
@@ -402,7 +458,11 @@ pub fn set_tool_permission(
     tool_name: String,
     mode: String,
 ) -> PomaResult<()> {
-    state.db.set_tool_permission(&tool_name, &mode)
+    state.db.set_tool_permission(&tool_name, &mode)?;
+    if mode == "deny" || mode == "ask" {
+        state.guardian.revoke_tool_scopes(&tool_name);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -417,8 +477,13 @@ pub fn approve_authorization(
     state: State<'_, AppState>,
     auth_id: String,
     operation_hash: String,
+    remember_for_folder: Option<bool>,
 ) -> PomaResult<PendingAuthorization> {
-    state.guardian.approve_authorization(&auth_id, &operation_hash)
+    state.guardian.approve_authorization_with_scope(
+        &auth_id,
+        &operation_hash,
+        remember_for_folder.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -432,6 +497,14 @@ pub fn list_audit_logs(
     limit: Option<i64>,
 ) -> PomaResult<Vec<AuditLogEntry>> {
     state.db.list_audit_logs(limit.unwrap_or(150))
+}
+
+#[tauri::command]
+pub fn list_telemetry_logs(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> PomaResult<Vec<AuditLogEntry>> {
+    state.db.list_telemetry_logs(limit.unwrap_or(100))
 }
 
 #[tauri::command]

@@ -1133,6 +1133,36 @@ impl Database {
         })
     }
 
+    pub fn list_telemetry_logs(&self, limit: i64) -> PomaResult<Vec<AuditLogEntry>> {
+        let clamped = limit.clamp(1, 300);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, actor, tool, action, target_path, operation_hash,
+                        risk_level, status, summary, detail_json, backup_id
+                 FROM audit_log
+                 WHERE tool = 'chat.telemetry'
+                 ORDER BY timestamp DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![clamped], |row| {
+                Ok(AuditLogEntry {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    actor: row.get(2)?,
+                    tool: row.get(3)?,
+                    action: row.get(4)?,
+                    target_path: row.get(5)?,
+                    operation_hash: row.get(6)?,
+                    risk_level: row.get(7)?,
+                    status: row.get(8)?,
+                    summary: row.get(9)?,
+                    detail_json: row.get(10)?,
+                    backup_id: row.get(11)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     // --- Backups ---
     pub fn insert_backup(
         &self,

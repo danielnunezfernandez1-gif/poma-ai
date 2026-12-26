@@ -314,6 +314,8 @@ pub struct OllamaProvider {
     name: String,
     base_url: String,
     client: Client,
+    /// Cached `/api/show` capabilities per model (5-minute TTL) to avoid repeating HTTP calls per turn.
+    capabilities_cache: Arc<Mutex<HashMap<String, (Instant, ModelCapabilities)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -390,6 +392,8 @@ struct OllamaChunkMessage {
     #[serde(default)]
     content: String,
     #[serde(default)]
+    thinking: String,
+    #[serde(default)]
     tool_calls: Option<Vec<ToolCall>>,
 }
 
@@ -397,15 +401,16 @@ impl OllamaProvider {
     pub fn new(id: String, name: String, base_url: String) -> PomaResult<Self> {
         let cleaned = normalize_url(&base_url)?;
         let client = Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(300))
-            .pool_max_idle_per_host(2)
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(4)
             .build()?;
         Ok(Self {
             id,
             name,
             base_url: cleaned,
             client,
+            capabilities_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -815,9 +820,18 @@ impl AIProvider for OllamaProvider {
         })
     }
 
-    fn model_supports_tools(&self, model: &str) -> BoxFuture<'_, bool> {
+    fn get_model_capabilities(&self, model: &str) -> BoxFuture<'_, ModelCapabilities> {
         let model_name = model.to_string();
         Box::pin(async move {
+            const CAP_TTL: Duration = Duration::from_secs(300);
+            if let Ok(guard) = self.capabilities_cache.lock() {
+                if let Some((cached_at, caps)) = guard.get(&model_name) {
+                    if cached_at.elapsed() < CAP_TTL {
+                        return caps.clone();
+                    }
+                }
+            }
+
             let url = format!("{}/api/show", self.base_url);
             let resp = self
                 .client
@@ -826,21 +840,51 @@ impl AIProvider for OllamaProvider {
                 .json(&serde_json::json!({ "model": model_name }))
                 .send()
                 .await;
-            let Ok(r) = resp else {
-                return true;
+
+            let caps = match resp {
+                Ok(r) if r.status().is_success() => match r.json::<OllamaShowResp>().await {
+                    Ok(parsed) => {
+                        let empty = parsed.capabilities.is_empty();
+                        let mut c = ModelCapabilities {
+                            vision: parsed.capabilities.iter().any(|x| x == "vision"),
+                            tools: empty || parsed.capabilities.iter().any(|x| x == "tools"),
+                            thinking: parsed.capabilities.iter().any(|x| x == "thinking"),
+                            completion: empty || parsed.capabilities.iter().any(|x| x == "completion"),
+                            ..Default::default()
+                        };
+                        for (k, v) in parsed.model_info {
+                            if k.ends_with(".context_length") {
+                                if let Some(n) = v.as_u64() {
+                                    c.context_length = Some(n);
+                                    break;
+                                }
+                            }
+                        }
+                        c
+                    }
+                    Err(_) => ModelCapabilities {
+                        tools: true,
+                        completion: true,
+                        ..Default::default()
+                    },
+                },
+                _ => ModelCapabilities {
+                    tools: true,
+                    completion: true,
+                    ..Default::default()
+                },
             };
-            if !r.status().is_success() {
-                return true;
+
+            if let Ok(mut guard) = self.capabilities_cache.lock() {
+                guard.insert(model_name, (Instant::now(), caps.clone()));
             }
-            let Ok(parsed) = r.json::<OllamaShowResp>().await else {
-                return true;
-            };
-            if parsed.capabilities.is_empty() {
-                // Older Ollama versions don't return `capabilities`; attempt tools with HTTP 400 fallback.
-                return true;
-            }
-            parsed.capabilities.iter().any(|c| c == "tools")
+            caps
         })
+    }
+
+    fn model_supports_tools(&self, model: &str) -> BoxFuture<'_, bool> {
+        let model_name = model.to_string();
+        Box::pin(async move { self.get_model_capabilities(&model_name).await.tools })
     }
 
     fn stream_chat(
@@ -852,15 +896,17 @@ impl AIProvider for OllamaProvider {
         Box::pin(async move {
             let started = Instant::now();
             let url = format!("{}/api/chat", self.base_url);
+            let keep_alive = req.keep_alive.unwrap_or_else(|| "10m".to_string());
             let mut body = serde_json::json!({
                 "model": req.model,
                 "messages": req.messages,
                 "stream": true,
+                "keep_alive": keep_alive,
             });
             if let Some(temp) = req.temperature {
                 body["options"] = serde_json::json!({ "temperature": temp });
             }
-            let sent_tools = if let Some(ref tools) = req.tools {
+            let mut sent_tools = if let Some(ref tools) = req.tools {
                 if !tools.is_empty() {
                     body["tools"] = serde_json::json!(tools);
                     true
@@ -870,6 +916,14 @@ impl AIProvider for OllamaProvider {
             } else {
                 false
             };
+            let mut sent_think = if let Some(t) = req.think {
+                body["think"] = serde_json::json!(t);
+                true
+            } else {
+                false
+            };
+            let mut think_suppressed = req.think == Some(false);
+            let mut retries: u32 = 0;
 
             let mut resp = self
                 .client
@@ -882,29 +936,46 @@ impl AIProvider for OllamaProvider {
                     message: format!("Error al conectar con Ollama: {e}"),
                 })?;
 
-            // Transparent fallback if the model/server rejects native tools with HTTP 400
-            if !resp.status().is_success() && sent_tools && resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            // Transparent fallback (up to 2 retries) if server/model rejects `think` or `tools` with HTTP 400
+            for _ in 0..2 {
+                if resp.status().is_success() || resp.status() != reqwest::StatusCode::BAD_REQUEST {
+                    break;
+                }
                 let err_txt = resp.text().await.unwrap_or_default();
-                if err_txt.to_lowercase().contains("tool") {
+                let err_lower = err_txt.to_lowercase();
+                let mut stripped = false;
+                if sent_think && (err_lower.contains("think") || err_lower.contains("unknown field")) {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("think");
+                    }
+                    sent_think = false;
+                    think_suppressed = false;
+                    stripped = true;
+                }
+                if sent_tools && err_lower.contains("tool") {
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("tools");
                     }
-                    resp = self
-                        .client
-                        .post(&url)
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| PomaError::Provider {
-                            provider: "ollama".into(),
-                            message: format!("Error al conectar con Ollama: {e}"),
-                        })?;
-                } else {
+                    sent_tools = false;
+                    stripped = true;
+                }
+                if !stripped {
                     return Err(PomaError::Provider {
                         provider: "ollama".into(),
                         message: format!("HTTP 400: {err_txt}"),
                     });
                 }
+                retries += 1;
+                resp = self
+                    .client
+                    .post(&url)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| PomaError::Provider {
+                        provider: "ollama".into(),
+                        message: format!("Error al conectar con Ollama: {e}"),
+                    })?;
             }
 
             if !resp.status().is_success() {
@@ -920,6 +991,7 @@ impl AIProvider for OllamaProvider {
             let mut buffer = String::new();
             let mut full_text = String::new();
             let mut collected_tool_calls: Vec<ToolCall> = Vec::new();
+            let mut thinking_chars: usize = 0;
             let mut eval_count: Option<i64> = None;
             let mut duration_ms: Option<i64> = None;
 
@@ -953,6 +1025,9 @@ impl AIProvider for OllamaProvider {
                                     let mut delta = String::new();
                                     if let Some(msg) = chunk.message {
                                         delta = msg.content;
+                                        if !msg.thinking.is_empty() {
+                                            thinking_chars += msg.thinking.chars().count();
+                                        }
                                         if let Some(tcs) = msg.tool_calls {
                                             collected_tool_calls.extend(tcs);
                                         }
@@ -972,6 +1047,9 @@ impl AIProvider for OllamaProvider {
                                             tool_calls: collected_tool_calls,
                                             eval_count,
                                             duration_ms,
+                                            thinking_chars,
+                                            retries,
+                                            think_suppressed,
                                         });
                                     } else if !delta.is_empty() {
                                         on_chunk(delta, false, None, None);
@@ -994,6 +1072,9 @@ impl AIProvider for OllamaProvider {
                 tool_calls: collected_tool_calls,
                 eval_count,
                 duration_ms: duration_ms.or(Some(elapsed)),
+                thinking_chars,
+                retries,
+                think_suppressed,
             })
         })
     }
@@ -1107,6 +1188,8 @@ mod tests {
                     }],
                     temperature: Some(0.2),
                     tools: Some(vec![serde_json::json!({"type":"function","function":{"name":"write_file"}})]),
+                    think: None,
+                    keep_alive: None,
                 },
                 CancelFlag::new(),
                 Box::new(|_, _, _, _| {}),
@@ -1175,6 +1258,8 @@ mod tests {
                     }],
                     temperature: Some(0.2),
                     tools: Some(vec![serde_json::json!({"type":"function","function":{"name":"read_file"}})]),
+                    think: None,
+                    keep_alive: None,
                 },
                 CancelFlag::new(),
                 Box::new(|_, _, _, _| {}),

@@ -1,21 +1,36 @@
-import { RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
+import { Gauge, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatBytes, formatDateTime, formatShortError } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { AuditLogEntry, BackupRecord } from "../lib/types";
+import type { AuditLogEntry, BackupRecord, ChatExecutionTrace } from "../lib/types";
 import { useApp } from "../store/appStore";
+
+function parseTrace(raw: string | null): ChatExecutionTrace | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as ChatExecutionTrace;
+  } catch {
+    return null;
+  }
+}
 
 export function HistoryView() {
   const { nativeReady, pushToast, refreshOverview } = useApp();
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [telemetry, setTelemetry] = useState<AuditLogEntry[]>([]);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
-  const [tab, setTab] = useState<"audit" | "backups">("audit");
+  const [tab, setTab] = useState<"audit" | "diagnostics" | "backups">("audit");
 
   const load = useCallback(async () => {
     if (!nativeReady) return;
     try {
-      const [a, b] = await Promise.all([api.listAuditLogs(150), api.listBackups(100)]);
-      setLogs(a);
+      const [a, t, b] = await Promise.all([
+        api.listAuditLogs(150),
+        api.listTelemetryLogs(100),
+        api.listBackups(100),
+      ]);
+      setLogs(a.filter((entry) => entry.tool !== "chat.telemetry"));
+      setTelemetry(t);
       setBackups(b);
     } catch (err) {
       pushToast("error", formatShortError(err));
@@ -40,7 +55,7 @@ export function HistoryView() {
   return (
     <div className="space-y-4 max-w-[1400px] mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 rounded-lg border border-emerald-500/15 bg-obsidian-900 p-1">
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-emerald-500/15 bg-obsidian-900 p-1">
           <button
             type="button"
             onClick={() => setTab("audit")}
@@ -49,6 +64,15 @@ export function HistoryView() {
             }`}
           >
             Registro de auditoría ({logs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("diagnostics")}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              tab === "diagnostics" ? "bg-forest-800 text-emerald-200" : "text-mist-400 hover:text-mist-100"
+            }`}
+          >
+            Diagnósticos de rendimiento ({telemetry.length})
           </button>
           <button
             type="button"
@@ -124,6 +148,110 @@ export function HistoryView() {
               </tbody>
             </table>
           </div>
+        </div>
+      ) : tab === "diagnostics" ? (
+        <div className="poma-panel p-4 space-y-3">
+          {telemetry.length === 0 ? (
+            <div className="py-10 text-center space-y-2 text-xs text-mist-500">
+              <Gauge className="h-7 w-7 mx-auto text-emerald-500/60" />
+              <p>Aún no hay mediciones de rendimiento registradas.</p>
+              <p className="text-2xs">
+                Aquí se registran internamente la duración de cada etapa, llamadas al modelo, lotes y reintentos sin recargar el chat.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5 max-h-[600px] overflow-y-auto">
+              {telemetry.map((entry) => {
+                const tr = parseTrace(entry.detail_json);
+                return (
+                  <div
+                    key={entry.id}
+                    className="rounded-lg border border-emerald-500/10 bg-obsidian-950 p-3.5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-semibold text-mist-100">
+                          {tr?.model_id || "modelo"}
+                        </span>
+                        <span className="font-mono text-2xs text-mist-500">
+                          {formatDateTime(entry.timestamp)}
+                        </span>
+                        {tr?.batched && (
+                          <span className="poma-badge bg-emerald-500/15 text-emerald-300 text-[10px]">
+                            Lote agrupado
+                          </span>
+                        )}
+                        {tr?.scope_grant_reused && (
+                          <span className="poma-badge bg-forest-800 text-emerald-200 text-[10px]">
+                            Permiso de carpeta reutilizado
+                          </span>
+                        )}
+                        {tr?.think_suppressed && (
+                          <span className="poma-badge bg-obsidian-800 text-mist-300 text-[10px]">
+                            think: off
+                          </span>
+                        )}
+                        {tr?.short_circuited_final_llm && (
+                          <span className="poma-badge bg-emerald-500/10 text-emerald-300 text-[10px]">
+                            Sin ronda final redundante
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-emerald-300">
+                        {tr ? `${tr.total_ms} ms total` : entry.summary}
+                      </span>
+                    </div>
+
+                    {tr && (
+                      <div className="grid gap-2 sm:grid-cols-4 lg:grid-cols-6 text-2xs">
+                        <div className="rounded bg-obsidian-900 px-2.5 py-1.5 border border-emerald-500/5">
+                          <div className="text-mist-500">LLM llamada</div>
+                          <div className="font-mono text-mist-200">{tr.model_tool_call_ms} ms</div>
+                        </div>
+                        <div className="rounded bg-obsidian-900 px-2.5 py-1.5 border border-emerald-500/5">
+                          <div className="text-mist-500">Autorización</div>
+                          <div className="font-mono text-mist-200">{tr.authorization_ms} ms</div>
+                        </div>
+                        <div className="rounded bg-obsidian-900 px-2.5 py-1.5 border border-emerald-500/5">
+                          <div className="text-mist-500">Ejecución disco</div>
+                          <div className="font-mono text-mist-200">{tr.execution_ms} ms</div>
+                        </div>
+                        <div className="rounded bg-obsidian-900 px-2.5 py-1.5 border border-emerald-500/5">
+                          <div className="text-mist-500">Retorno / final</div>
+                          <div className="font-mono text-mist-200">
+                            {tr.tool_return_ms} / {tr.model_followup_ms} ms
+                          </div>
+                        </div>
+                        <div className="rounded bg-obsidian-900 px-2.5 py-1.5 border border-emerald-500/5">
+                          <div className="text-mist-500">Llamadas / Reintentos</div>
+                          <div className="font-mono text-mist-200">
+                            {tr.llm_calls} / {tr.retries}
+                          </div>
+                        </div>
+                        <div className="rounded bg-obsidian-900 px-2.5 py-1.5 border border-emerald-500/5">
+                          <div className="text-mist-500">Archivos / Prompt</div>
+                          <div className="font-mono text-mist-200">
+                            {tr.files_processed} · {tr.system_prompt_chars} ch
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {tr && tr.tools_used.length > 0 && (
+                      <div className="text-2xs text-mist-400">
+                        Herramientas: <span className="font-mono text-mist-200">{tr.tools_used.join(", ")}</span>
+                        {tr.thinking_chars > 0 && (
+                          <span className="ml-3 text-amber-300">
+                            · thinking oculto: {tr.thinking_chars} ch
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       ) : (
         <div className="poma-panel p-4 space-y-3">

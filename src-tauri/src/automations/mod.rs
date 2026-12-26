@@ -343,6 +343,8 @@ impl AutomationsService {
                             }],
                             temperature: Some(0.4),
                             tools: None,
+                            think: None,
+                            keep_alive: None,
                         };
                         let cancel = CancelFlag::new();
                         match provider.stream_chat(req, cancel, Box::new(|_, _, _, _| {})).await {

@@ -27,6 +27,10 @@ pub struct PendingAuthorization {
     pub created_at: String,
     pub expires_at: String,
     pub approved: bool,
+    #[serde(default)]
+    pub folder_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_session_remember: bool,
 }
 
 struct StoredAuth {
@@ -39,6 +43,9 @@ pub struct GuardianEngine {
     db: Arc<Database>,
     backup_dir: PathBuf,
     pending: Mutex<HashMap<String, StoredAuth>>,
+    /// Temporary scoped grants: `(tool_name, authorized_folder_id)` -> expiration.
+    /// Destructive tools (`files.delete`) are strictly rejected from this cache.
+    scoped_grants: Mutex<HashMap<(String, String), DateTime<Utc>>>,
 }
 
 impl GuardianEngine {
@@ -49,7 +56,64 @@ impl GuardianEngine {
             db,
             backup_dir,
             pending: Mutex::new(HashMap::new()),
+            scoped_grants: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn grant_folder_scope(&self, tool: &str, folder_id: &str, ttl_secs: i64) -> PomaResult<()> {
+        if tool == "files.delete" {
+            return Err(PomaError::GuardianDenied(
+                "Las operaciones destructivas (files.delete) nunca admiten autorización temporal reutilizable.".into(),
+            ));
+        }
+        let ttl = ttl_secs.clamp(60, 3600);
+        let expires = Utc::now() + Duration::seconds(ttl);
+        let mut grants = self
+            .scoped_grants
+            .lock()
+            .map_err(|_| PomaError::GuardianDenied("Guardian scope lock poisoned".into()))?;
+        let now = Utc::now();
+        grants.retain(|_, exp| *exp > now);
+        grants.insert((tool.to_string(), folder_id.to_string()), expires);
+        let _ = self.db.insert_audit(
+            "user",
+            tool,
+            "grant_folder_scope",
+            Some(folder_id),
+            "",
+            "medium",
+            "approved",
+            &format!("Autorización temporal concedida para carpeta '{folder_id}' ({ttl}s)"),
+            None,
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn has_folder_scope(&self, tool: &str, folder_ids: &[String]) -> bool {
+        if tool == "files.delete" || folder_ids.is_empty() {
+            return false;
+        }
+        let Ok(mut grants) = self.scoped_grants.lock() else {
+            return false;
+        };
+        let now = Utc::now();
+        grants.retain(|_, exp| *exp > now);
+        folder_ids
+            .iter()
+            .all(|fid| grants.get(&(tool.to_string(), fid.clone())).map(|exp| *exp > now).unwrap_or(false))
+    }
+
+    pub fn revoke_folder_scopes(&self, folder_id: &str) {
+        if let Ok(mut grants) = self.scoped_grants.lock() {
+            grants.retain(|(_, fid), _| fid != folder_id);
+        }
+    }
+
+    pub fn revoke_tool_scopes(&self, tool: &str) {
+        if let Ok(mut grants) = self.scoped_grants.lock() {
+            grants.retain(|(t, _), _| t != tool);
+        }
     }
 
     fn auth_ttl_secs(&self) -> i64 {
@@ -101,6 +165,34 @@ impl GuardianEngine {
         risk_level: RiskLevel,
         params_json: String,
     ) -> PomaResult<PendingAuthorization> {
+        self.request_authorization_with_scope(
+            tool,
+            action,
+            target_path,
+            summary,
+            consequences,
+            diff_preview,
+            risk_level,
+            params_json,
+            Vec::new(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_authorization_with_scope(
+        &self,
+        tool: &str,
+        action: &str,
+        target_path: &str,
+        summary: &str,
+        consequences: Vec<String>,
+        diff_preview: Option<String>,
+        risk_level: RiskLevel,
+        params_json: String,
+        folder_ids: Vec<String>,
+        allow_session_remember: bool,
+    ) -> PomaResult<PendingAuthorization> {
         self.ensure_tool_allowed(tool)?;
 
         let id = Uuid::new_v4().to_string();
@@ -108,6 +200,10 @@ impl GuardianEngine {
         let ttl = self.auth_ttl_secs();
         let expires_dt = now + Duration::seconds(ttl);
         let operation_hash = compute_operation_hash(tool, action, target_path, &params_json);
+        let safe_remember = allow_session_remember
+            && tool != "files.delete"
+            && !risk_level.requires_enhanced_confirmation()
+            && !folder_ids.is_empty();
 
         let record = PendingAuthorization {
             id: id.clone(),
@@ -124,6 +220,8 @@ impl GuardianEngine {
             created_at: now.to_rfc3339(),
             expires_at: expires_dt.to_rfc3339(),
             approved: false,
+            folder_ids,
+            allow_session_remember: safe_remember,
         };
 
         let mut map = self
@@ -157,36 +255,60 @@ impl GuardianEngine {
     }
 
     pub fn approve_authorization(&self, auth_id: &str, expected_hash: &str) -> PomaResult<PendingAuthorization> {
-        let mut map = self
-            .pending
-            .lock()
-            .map_err(|_| PomaError::GuardianDenied("Guardian state poisoned".into()))?;
-        Self::prune_expired(&mut map);
+        self.approve_authorization_with_scope(auth_id, expected_hash, false)
+    }
 
-        let item = map
-            .get_mut(auth_id)
-            .ok_or_else(|| PomaError::AuthorizationInvalid("Solicitud expirada o inexistente".into()))?;
+    pub fn approve_authorization_with_scope(
+        &self,
+        auth_id: &str,
+        expected_hash: &str,
+        remember_for_folder: bool,
+    ) -> PomaResult<PendingAuthorization> {
+        let approved_record = {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| PomaError::GuardianDenied("Guardian state poisoned".into()))?;
+            Self::prune_expired(&mut map);
 
-        if item.record.operation_hash != expected_hash {
-            return Err(PomaError::AuthorizationInvalid(
-                "El hash de la operación no coincide. Los parámetros cambiaron; solicita nueva autorización.".into(),
-            ));
-        }
+            let item = map
+                .get_mut(auth_id)
+                .ok_or_else(|| PomaError::AuthorizationInvalid("Solicitud expirada o inexistente".into()))?;
 
-        item.record.approved = true;
+            if item.record.operation_hash != expected_hash {
+                return Err(PomaError::AuthorizationInvalid(
+                    "El hash de la operación no coincide. Los parámetros cambiaron; solicita nueva autorización.".into(),
+                ));
+            }
+
+            item.record.approved = true;
+            item.record.clone()
+        };
+
         let _ = self.db.insert_audit(
             "user",
-            &item.record.tool,
-            &format!("approve:{}", item.record.action),
-            Some(&item.record.target_path),
-            &item.record.operation_hash,
-            item.record.risk_level.as_str(),
+            &approved_record.tool,
+            &format!("approve:{}", approved_record.action),
+            Some(&approved_record.target_path),
+            &approved_record.operation_hash,
+            approved_record.risk_level.as_str(),
             "approved",
-            &format!("Usuario aprobó: {}", item.record.summary),
+            &format!("Usuario aprobó: {}", approved_record.summary),
             None,
             None,
         );
-        Ok(item.record.clone())
+
+        if remember_for_folder
+            && approved_record.allow_session_remember
+            && approved_record.tool != "files.delete"
+            && !approved_record.folder_ids.is_empty()
+        {
+            for fid in &approved_record.folder_ids {
+                let _ = self.grant_folder_scope(&approved_record.tool, fid, 900);
+            }
+        }
+
+        Ok(approved_record)
     }
 
     pub fn deny_authorization(&self, auth_id: &str) -> PomaResult<()> {
