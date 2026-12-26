@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] — 2026-12-26
+### Novedades y correcciones
+- **Nueva pestaña «Proveedor local» debajo de Sistema**: toda la gestión de Ollama (estado, URL, Ejecutar/Cerrar, recomendador por hardware, catálogo por categorías, descargas con pausa/reanudar y borrado de modelos) pasa de Configuración a su propia pestaña dedicada en la barra lateral.
+- **LibreHardwareMonitor en segundo plano**: al iniciar LibreHardwareMonitor desde Poma AI se configura automáticamente `LibreHardwareMonitor.config` (`startMinMenuItem`, `minTrayMenuItem` y servidor JSON local en el puerto `8085`) para abrirse oculto en segundo plano sin ventana en pantalla.
+- **Lectura real de temperaturas de CPU y RAM corregida**: ahora lee instantáneamente desde el servidor JSON local de LibreHardwareMonitor (`127.0.0.1:8085/data.json`) con respaldo dual WMI (`Get-CimInstance` y `Get-WmiObject` sobre `root\LibreHardwareMonitor`) e invalida la caché al pulsar *Actualizar*.
+- **Cierre real de LibreHardwareMonitor corregido**: al ejecutarse como Administrador en Windows, el cierre ahora eleva `taskkill` automáticamente si es necesario para terminar el proceso limpiamente.
+
 ## [0.4.0] — 2026-12-26
 ### Novedades
 - **Gestor completo de modelos de Ollama dentro de Poma AI**:

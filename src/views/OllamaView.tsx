@@ -1,0 +1,151 @@
+import {
+  CheckCircle2,
+  ExternalLink,
+  Play,
+  RefreshCw,
+  Square,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { OllamaModelManager } from "../components/OllamaModelManager";
+import { formatShortError } from "../lib/format";
+import { api } from "../lib/tauri";
+import { useApp } from "../store/appStore";
+
+export function OllamaView() {
+  const {
+    nativeReady,
+    ollamaStatus,
+    refreshDiscovery,
+    discovering,
+    startingOllama,
+    stoppingOllama,
+    startOllama,
+    stopOllama,
+    pushToast,
+  } = useApp();
+
+  const [ollamaUrl, setOllamaUrl] = useState("http://localhost:11434");
+
+  const loadProvider = useCallback(async () => {
+    if (!nativeReady) return;
+    try {
+      const providers = await api.listProviders();
+      const ollama = providers.find((p) => p.id === "ollama-local");
+      if (ollama) setOllamaUrl(ollama.base_url);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  }, [nativeReady, pushToast]);
+
+  useEffect(() => {
+    void loadProvider();
+  }, [loadProvider]);
+
+  const handleSaveOllamaUrl = async () => {
+    try {
+      await api.updateProviderUrl("ollama-local", ollamaUrl);
+      await refreshDiscovery(false);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-5xl mx-auto pb-8">
+      <section className="poma-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-mist-100">Proveedor local: Ollama</h2>
+            <p className="text-2xs text-mist-400">
+              Detección automática mediante la API oficial. Controla el servicio local, descubre recomendaciones según tu PC e instala o elimina modelos directamente desde Poma AI.
+            </p>
+          </div>
+          <span
+            className={`poma-badge ${
+              ollamaStatus?.reachable
+                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+            }`}
+          >
+            {ollamaStatus?.reachable ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Conectado {ollamaStatus.version ? `v${ollamaStatus.version}` : ""}
+              </>
+            ) : (
+              <>
+                <XCircle className="h-3.5 w-3.5" />
+                Sin conexión
+              </>
+            )}
+          </span>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={ollamaUrl}
+            onChange={(e) => setOllamaUrl(e.target.value)}
+            placeholder="http://localhost:11434"
+            className="poma-input font-mono text-xs flex-1"
+          />
+          {!ollamaStatus?.reachable ? (
+            <button
+              type="button"
+              disabled={!nativeReady || startingOllama}
+              onClick={() => void startOllama()}
+              className="poma-btn-secondary !text-xs shrink-0"
+            >
+              <Play className="h-3.5 w-3.5 text-emerald-400" />
+              {startingOllama ? "Iniciando..." : "Ejecutar Ollama"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!nativeReady || stoppingOllama}
+              onClick={() => void stopOllama()}
+              className="poma-btn-danger !text-xs shrink-0"
+            >
+              <Square className="h-3 w-3" />
+              {stoppingOllama ? "Cerrando..." : "Cerrar Ollama"}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!nativeReady || discovering}
+            onClick={() => void handleSaveOllamaUrl()}
+            className="poma-btn-primary !text-xs shrink-0"
+          >
+            Guardar y probar
+          </button>
+          <button
+            type="button"
+            disabled={!nativeReady || discovering}
+            onClick={() => void refreshDiscovery(false)}
+            className="poma-btn-secondary !text-xs shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${discovering ? "animate-spin" : ""}`} />
+            Actualizar
+          </button>
+          <button
+            type="button"
+            onClick={() => void api.openExternalUrl("https://ollama.com/download")}
+            className="poma-btn-secondary !text-xs shrink-0"
+          >
+            Instalar Ollama
+            <ExternalLink className="h-3 w-3" />
+          </button>
+        </div>
+
+        {ollamaStatus?.error && (
+          <div className="rounded-lg border border-amber-500/25 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+            {ollamaStatus.error}
+          </div>
+        )}
+
+        <OllamaModelManager />
+      </section>
+    </div>
+  );
+}

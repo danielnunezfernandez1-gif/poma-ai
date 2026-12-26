@@ -1,6 +1,7 @@
 import {
   Activity,
   ArrowUpCircle,
+  Cpu,
   History,
   Home,
   MessageSquare,
@@ -25,6 +26,7 @@ const PRIMARY_ITEMS: NavItem[] = [
   { id: "optimizer", label: "Poma Optimizer", icon: Sparkles },
   { id: "automations", label: "Poma Auto", icon: Workflow },
   { id: "system", label: "Sistema", icon: Activity },
+  { id: "ollama", label: "Proveedor local", icon: Cpu },
   { id: "history", label: "Historial", icon: History },
 ];
 

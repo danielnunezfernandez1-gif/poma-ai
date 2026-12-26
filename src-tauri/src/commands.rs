@@ -418,6 +418,9 @@ pub async fn get_system_snapshot(
     let sys = state.system.clone();
     let inc_p = include_processes.unwrap_or(true);
     let inc_s = include_software.unwrap_or(false);
+    if inc_s {
+        crate::system::invalidate_thermal_cache();
+    }
     tokio::task::spawn_blocking(move || sys.snapshot(inc_p, inc_s))
         .await
         .map_err(|e| crate::error::PomaError::Io(format!("System task error: {e}")))

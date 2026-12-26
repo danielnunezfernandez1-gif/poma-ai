@@ -8,11 +8,12 @@ const TITLES: Record<NavSection, { title: string; subtitle: string }> = {
   chat: { title: "Chat", subtitle: "Proyectos, carpetas, modelos independientes y Poma Guardian" },
   files: { title: "Poma Guardian", subtitle: "Solicitudes de acceso del modelo, carpetas autorizadas y control seguro" },
   system: { title: "Poma System", subtitle: "Monitorización real, gráficas desplegables y alertas térmicas" },
+  ollama: { title: "Proveedor local · Ollama", subtitle: "Servicio local, catálogo de modelos, recomendador por hardware y descargas" },
   optimizer: { title: "Poma Optimizer", subtitle: "Diagnóstico basado en evidencia y soluciones autorizadas" },
   automations: { title: "Poma Auto", subtitle: "Automatizaciones locales con disparadores, sonidos y acciones personalizables" },
   history: { title: "Historial y Auditoría", subtitle: "Registro de Poma Guardian y copias de seguridad" },
   version: { title: "Versión y Actualizaciones", subtitle: "Versión instalada, informes por versión y actualización integrada" },
-  settings: { title: "Configuración", subtitle: "Modelos Ollama, Poma Vigilance, sonidos, alertas, permisos y datos" },
+  settings: { title: "Configuración", subtitle: "Poma Vigilance, sonidos, alertas, permisos y datos locales" },
 };
 
 export function TopBar() {

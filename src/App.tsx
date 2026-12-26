@@ -10,6 +10,7 @@ const HomeView = lazy(() => import("./views/HomeView").then((m) => ({ default: m
 const ChatView = lazy(() => import("./views/ChatView").then((m) => ({ default: m.ChatView })));
 const FilesView = lazy(() => import("./views/FilesView").then((m) => ({ default: m.FilesView })));
 const SystemView = lazy(() => import("./views/SystemView").then((m) => ({ default: m.SystemView })));
+const OllamaView = lazy(() => import("./views/OllamaView").then((m) => ({ default: m.OllamaView })));
 const OptimizerView = lazy(() => import("./views/OptimizerView").then((m) => ({ default: m.OptimizerView })));
 const AutomationsView = lazy(() => import("./views/AutomationsView").then((m) => ({ default: m.AutomationsView })));
 const HistoryView = lazy(() => import("./views/HistoryView").then((m) => ({ default: m.HistoryView })));
@@ -29,6 +30,8 @@ function WorkspaceShell() {
         return <FilesView />;
       case "system":
         return <SystemView />;
+      case "ollama":
+        return <OllamaView />;
       case "optimizer":
         return <OptimizerView />;
       case "automations":

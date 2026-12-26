@@ -407,20 +407,26 @@ fn query_cpu_and_ram_temperatures() -> (Option<f32>, Option<f32>) {
                 || l.contains("coretemp")
         })
         .map(|c| c.temperature())
-        .filter(|t| *t > 1.0 && *t < 150.0);
+        .filter(|t| *t > 5.0 && *t < 130.0);
 
-    let ram_temp = components
+    let mut ram_temp = components
         .iter()
         .find(|c| {
             let l = c.label().to_lowercase();
             l.contains("ram") || l.contains("dimm") || l.contains("ddr") || l.contains("spd") || l.contains("memory")
         })
         .map(|c| c.temperature())
-        .filter(|t| *t > 1.0 && *t < 130.0);
+        .filter(|t| *t > 5.0 && *t < 120.0);
 
     #[cfg(target_os = "windows")]
-    if cpu_temp.is_none() {
-        cpu_temp = query_windows_thermal_zone_c();
+    if cpu_temp.is_none() || ram_temp.is_none() {
+        let (win_cpu, win_ram) = query_windows_cpu_and_ram_temps_c();
+        if cpu_temp.is_none() {
+            cpu_temp = win_cpu;
+        }
+        if ram_temp.is_none() {
+            ram_temp = win_ram;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -432,82 +438,214 @@ fn query_cpu_and_ram_temperatures() -> (Option<f32>, Option<f32>) {
 }
 
 #[cfg(target_os = "windows")]
-fn query_windows_thermal_zone_c() -> Option<f32> {
-    use std::os::windows::process::CommandExt;
-    use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
+static WIN_THERMAL_CACHE: std::sync::OnceLock<Mutex<Option<(std::time::Instant, (Option<f32>, Option<f32>))>>> =
+    std::sync::OnceLock::new();
 
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<f32>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, val)) = *guard {
-            if ts.elapsed() < Duration::from_secs(6) {
-                return val;
+#[cfg(target_os = "windows")]
+pub fn invalidate_thermal_cache() {
+    if let Some(cache) = WIN_THERMAL_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn invalidate_thermal_cache() {}
+
+fn parse_temp_value_str(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .replace("°C", "")
+        .replace("°F", "")
+        .replace(',', ".");
+    let token = cleaned.split_whitespace().next()?;
+    let val = token.parse::<f32>().ok()?;
+    if val > 5.0 && val < 130.0 {
+        Some((val * 10.0).round() / 10.0)
+    } else {
+        None
+    }
+}
+
+fn walk_lhm_json(
+    node: &serde_json::Value,
+    hw_kind: Option<&str>,
+    in_temps: bool,
+    best_cpu: &mut Option<(u8, f32)>,
+    best_ram: &mut Option<f32>,
+) {
+    let text = node.get("Text").and_then(|v| v.as_str()).unwrap_or("");
+    let image = node.get("ImageURL").and_then(|v| v.as_str()).unwrap_or("");
+    let lower = text.to_lowercase();
+    let img_lower = image.to_lowercase();
+
+    let next_hw = if img_lower.contains("cpu") {
+        Some("cpu")
+    } else if img_lower.contains("ram") {
+        Some("ram")
+    } else {
+        hw_kind
+    };
+
+    let next_in_temps = in_temps || lower == "temperatures" || lower.contains("temperat");
+
+    if next_in_temps {
+        if let Some(val_str) = node.get("Value").and_then(|v| v.as_str()) {
+            if let Some(temp) = parse_temp_value_str(val_str) {
+                match next_hw {
+                    Some("cpu") => {
+                        let prio = if lower.contains("package") || lower.contains("tctl") || lower.contains("tdie") {
+                            3
+                        } else if lower.contains("average") || lower.contains("max") || lower.contains("core") {
+                            2
+                        } else {
+                            1
+                        };
+                        if best_cpu.map(|(p, _)| prio > p).unwrap_or(true) {
+                            *best_cpu = Some((prio, temp));
+                        }
+                    }
+                    Some("ram") => {
+                        if best_ram.is_none() {
+                            *best_ram = Some(temp);
+                        }
+                    }
+                    _ => {
+                        if lower.contains("dimm") || lower.contains("ddr") || lower.contains("spd") {
+                            if best_ram.is_none() {
+                                *best_ram = Some(temp);
+                            }
+                        } else if lower.contains("cpu") || lower.contains("tctl") || lower.contains("package") {
+                            if best_cpu.is_none() {
+                                *best_cpu = Some((2, temp));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    // 1) Try LibreHardwareMonitor / OpenHardwareMonitor WMI (real CPU Package/Tctl/Core sensors).
-    // 2) Fallback to Windows ACPI thermal zones, filtering out the notorious static dummy ACPI
-    //    constants (e.g. 301 K / 3010 dK = 27.85 °C -> 27.9 °C) that desktop BIOSes hardcode.
-    let ps = r#"
-      $temp = $null;
-      foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
-        $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue |
-          Where-Object { $_.SensorType -eq 'Temperature' -and $_.Value -gt 5 -and $_.Value -lt 130 };
-        if ($sensors) {
-          $pick = $sensors | Where-Object { $_.Name -match 'Package|Tctl|Tdie|CPU Core|Core Average|Core Max|CPU' } | Select-Object -First 1;
-          if (-not $pick) { $pick = $sensors | Select-Object -First 1; }
-          if ($pick) { $temp = [math]::Round([double]$pick.Value, 1); break }
+    if let Some(children) = node.get("Children").and_then(|v| v.as_array()) {
+        for child in children {
+            walk_lhm_json(child, next_hw, next_in_temps, best_cpu, best_ram);
         }
-      }
-      if ($null -eq $temp) {
-        $zones = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue;
-        if ($zones) {
-          foreach ($z in $zones) {
-            $raw = if ($z.HighPrecisionTemperature -gt 2000) { ($z.HighPrecisionTemperature / 10.0) - 273.15 }
-                   elseif ($z.Temperature -gt 200) { $z.Temperature - 273.15 }
-                   else { $null };
-            if ($null -ne $raw -and $raw -gt 5 -and $raw -lt 130) {
-              $r = [math]::Round($raw, 1);
-              if ([math]::Abs($r - 27.9) -gt 0.15 -and [math]::Abs($r - 27.8) -gt 0.15 -and [math]::Abs($r - 25.0) -gt 0.15) {
-                $temp = $r; break
-              }
-            }
-          }
-        }
-      }
-      if ($null -eq $temp) {
-        $acpi = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue;
-        if ($acpi) {
-          foreach ($a in $acpi) {
-            if ($a.CurrentTemperature -gt 2000) {
-              $r = [math]::Round(($a.CurrentTemperature / 10.0) - 273.15, 1);
-              if ($r -gt 5 -and $r -lt 130 -and [math]::Abs($r - 27.9) -gt 0.15 -and [math]::Abs($r - 27.8) -gt 0.15 -and [math]::Abs($r - 25.0) -gt 0.15) {
-                $temp = $r; break
-              }
-            }
-          }
-        }
-      }
-      if ($null -ne $temp) { $temp }
-    "#;
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
-        .stdin(std::process::Stdio::null())
-        .creation_flags(0x08000000);
-    let result = cmd.output().ok().and_then(|out| {
-        if !out.status.success() {
-            return None;
-        }
-        let val = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .replace(',', ".")
-            .parse::<f32>()
-            .ok()?;
-        if val > 5.0 && val < 130.0 { Some(val) } else { None }
-    });
+    }
+}
 
+#[cfg(target_os = "windows")]
+fn query_lhm_http_json() -> (Option<f32>, Option<f32>) {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr: SocketAddr = "127.0.0.1:8085".parse().unwrap();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) else {
+        return (None, None);
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let req = b"GET /data.json HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req).is_err() {
+        return (None, None);
+    }
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).is_err() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+        return (None, None);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    let mut best_cpu: Option<(u8, f32)> = None;
+    let mut best_ram: Option<f32> = None;
+    walk_lhm_json(&json, None, false, &mut best_cpu, &mut best_ram);
+    (best_cpu.map(|(_, t)| t), best_ram)
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_cpu_and_ram_temps_c() -> (Option<f32>, Option<f32>) {
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let cache = WIN_THERMAL_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, vals)) = *guard {
+            if ts.elapsed() < Duration::from_secs(4) {
+                return vals;
+            }
+        }
+    }
+
+    // Fast path 1: LibreHardwareMonitor built-in local JSON server (instant, zero PowerShell!)
+    let (mut cpu_temp, mut ram_temp) = query_lhm_http_json();
+
+    // Path 2: WMI namespaces (both Get-CimInstance & Get-WmiObject with backslash namespace) + ACPI fallback
+    if cpu_temp.is_none() || ram_temp.is_none() {
+        let ps = r#"
+          $cpu = $null; $ram = $null;
+          foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
+            $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue;
+            if (-not $sensors) {
+              $sensors = Get-WmiObject -Namespace $ns -Class Sensor -ErrorAction SilentlyContinue;
+            }
+            if ($sensors) {
+              $temps = @($sensors | Where-Object { $_.SensorType -eq 'Temperature' -and [double]$_.Value -gt 5 -and [double]$_.Value -lt 130 });
+              if ($temps.Count -gt 0) {
+                $cpuPick = $temps | Where-Object { ($_.Identifier -match 'cpu' -or $_.Name -match 'CPU|Package|Tctl|Tdie') -and $_.Name -match 'Package|Tctl|Tdie|Average|Max' } | Select-Object -First 1;
+                if (-not $cpuPick) { $cpuPick = $temps | Where-Object { $_.Identifier -match 'cpu' -or $_.Name -match 'CPU|Core' } | Select-Object -First 1; }
+                if ($cpuPick) { $cpu = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', [double]$cpuPick.Value) }
+                $ramPick = $temps | Where-Object { $_.Identifier -match 'ram|memory|dimm' -or $_.Name -match 'DIMM|RAM|Memory|SPD|DDR' } | Select-Object -First 1;
+                if ($ramPick) { $ram = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', [double]$ramPick.Value) }
+                if ($cpu -or $ram) { break }
+              }
+            }
+          }
+          if (-not $cpu) {
+            $zones = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue;
+            if ($zones) {
+              foreach ($z in $zones) {
+                $raw = if ($z.HighPrecisionTemperature -gt 2000) { ($z.HighPrecisionTemperature / 10.0) - 273.15 }
+                       elseif ($z.Temperature -gt 200) { $z.Temperature - 273.15 }
+                       else { $null };
+                if ($null -ne $raw -and $raw -gt 5 -and $raw -lt 130) {
+                  $r = [math]::Round($raw, 1);
+                  if ([math]::Abs($r - 27.9) -gt 0.15 -and [math]::Abs($r - 27.8) -gt 0.15 -and [math]::Abs($r - 25.0) -gt 0.15) {
+                    $cpu = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', $r); break
+                  }
+                }
+              }
+            }
+          }
+          Write-Output "CPU=$cpu;RAM=$ram"
+        "#;
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x08000000);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for part in text.trim().split(';') {
+                    if let Some(v) = part.strip_prefix("CPU=") {
+                        if cpu_temp.is_none() {
+                            cpu_temp = parse_temp_value_str(v);
+                        }
+                    } else if let Some(v) = part.strip_prefix("RAM=") {
+                        if ram_temp.is_none() {
+                            ram_temp = parse_temp_value_str(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let result = (cpu_temp, ram_temp);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), result));
     }
@@ -763,7 +901,49 @@ pub fn get_lhm_status(custom_path: Option<&str>) -> LhmStatus {
     }
 }
 
+fn upsert_lhm_config_key(xml: &str, key: &str, value: &str) -> String {
+    let needle = format!("key=\"{key}\"");
+    if let Some(pos) = xml.find(&needle) {
+        if let Some(line_start) = xml[..pos].rfind('<') {
+            if let Some(rel_end) = xml[line_start..].find("/>") {
+                let line_end = line_start + rel_end + 2;
+                let replacement = format!("<add key=\"{key}\" value=\"{value}\" />");
+                let mut out = String::with_capacity(xml.len() + 32);
+                out.push_str(&xml[..line_start]);
+                out.push_str(&replacement);
+                out.push_str(&xml[line_end..]);
+                return out;
+            }
+        }
+    }
+    if let Some(close_pos) = xml.find("</appSettings>") {
+        let insert = format!("    <add key=\"{key}\" value=\"{value}\" />\n  ");
+        let mut out = String::with_capacity(xml.len() + insert.len());
+        out.push_str(&xml[..close_pos]);
+        out.push_str(&insert);
+        out.push_str(&xml[close_pos..]);
+        return out;
+    }
+    xml.to_string()
+}
+
+fn ensure_lhm_background_config(exe_path: &str) {
+    let Some(dir) = std::path::Path::new(exe_path).parent() else {
+        return;
+    };
+    let cfg_path = dir.join("LibreHardwareMonitor.config");
+    let base_xml = std::fs::read_to_string(&cfg_path).unwrap_or_else(|_| {
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<configuration>\n  <appSettings>\n  </appSettings>\n</configuration>\n".to_string()
+    });
+    let mut updated = upsert_lhm_config_key(&base_xml, "startMinMenuItem", "true");
+    updated = upsert_lhm_config_key(&updated, "minTrayMenuItem", "true");
+    updated = upsert_lhm_config_key(&updated, "runWebServerMenuItem", "true");
+    updated = upsert_lhm_config_key(&updated, "listenerPort", "8085");
+    let _ = std::fs::write(&cfg_path, updated);
+}
+
 pub fn start_lhm_service(custom_path: Option<&str>) -> crate::error::PomaResult<String> {
+    invalidate_thermal_cache();
     if is_lhm_running() {
         return Ok("LibreHardwareMonitor ya estaba en ejecución.".to_string());
     }
@@ -773,11 +953,14 @@ pub fn start_lhm_service(custom_path: Option<&str>) -> crate::error::PomaResult<
         ));
     };
 
+    // Configure LHM to start silently minimized to tray + enable local JSON sensor server
+    ensure_lhm_background_config(&exe);
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         let escaped = exe.replace('\'', "''");
-        let ps = format!("Start-Process -FilePath '{escaped}' -Verb RunAs -WindowStyle Minimized");
+        let ps = format!("Start-Process -FilePath '{escaped}' -Verb RunAs -WindowStyle Hidden");
         let mut cmd = std::process::Command::new("powershell");
         cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
             .stdin(std::process::Stdio::null())
@@ -786,7 +969,7 @@ pub fn start_lhm_service(custom_path: Option<&str>) -> crate::error::PomaResult<
             .creation_flags(0x08000000);
         cmd.spawn()
             .map_err(|e| crate::error::PomaError::Io(format!("No se pudo iniciar LibreHardwareMonitor: {e}")))?;
-        Ok("Iniciando LibreHardwareMonitor (acepta el aviso de permisos si Windows lo solicita).".to_string())
+        Ok("LibreHardwareMonitor iniciado en segundo plano (acepta el aviso de permisos si Windows lo solicita).".to_string())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -799,9 +982,11 @@ pub fn start_lhm_service(custom_path: Option<&str>) -> crate::error::PomaResult<
 }
 
 pub fn stop_lhm_service() -> crate::error::PomaResult<String> {
+    invalidate_thermal_cache();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        // 1) Try standard termination first
         for img in ["LibreHardwareMonitor.exe", "OpenHardwareMonitor.exe"] {
             let mut cmd = std::process::Command::new("taskkill");
             cmd.args(["/F", "/IM", img, "/T"])
@@ -811,7 +996,24 @@ pub fn stop_lhm_service() -> crate::error::PomaResult<String> {
                 .creation_flags(0x08000000);
             let _ = cmd.output();
         }
-        Ok("LibreHardwareMonitor cerrado.".to_string())
+        // 2) Because LHM runs elevated (Administrator), a non-elevated taskkill gets Access Denied;
+        //    if still running, invoke elevated taskkill so it actually closes.
+        if is_lhm_running() {
+            let ps = "Start-Process -FilePath 'taskkill.exe' -ArgumentList '/F','/IM','LibreHardwareMonitor.exe','/T' -Verb RunAs -WindowStyle Hidden -Wait";
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x08000000);
+            let _ = cmd.output();
+        }
+        if is_lhm_running() {
+            return Err(crate::error::PomaError::Io(
+                "No se pudo cerrar LibreHardwareMonitor (se requiere aceptar el aviso de permisos de Windows).".into(),
+            ));
+        }
+        Ok("LibreHardwareMonitor cerrado correctamente.".to_string())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -832,5 +1034,41 @@ mod tests {
         assert!(snap.cpu.core_count > 0);
         assert!(snap.cpu.usage_percent >= 0.0);
         assert!(snap.process_count > 0);
+    }
+
+    #[test]
+    fn test_walk_lhm_json_extracts_cpu_and_ram_temps() {
+        let sample = serde_json::json!({
+            "Children": [{
+                "Text": "MY-PC",
+                "Children": [
+                    {
+                        "Text": "AMD Ryzen 7",
+                        "ImageURL": "images_icon/cpu.png",
+                        "Children": [{
+                            "Text": "Temperatures",
+                            "Children": [
+                                { "Text": "Core (Tctl/Tdie)", "Value": "54,6 °C" }
+                            ]
+                        }]
+                    },
+                    {
+                        "Text": "Generic Memory",
+                        "ImageURL": "images_icon/ram.png",
+                        "Children": [{
+                            "Text": "Temperatures",
+                            "Children": [
+                                { "Text": "DIMM #1", "Value": "38.2 °C" }
+                            ]
+                        }]
+                    }
+                ]
+            }]
+        });
+        let mut best_cpu = None;
+        let mut best_ram = None;
+        walk_lhm_json(&sample, None, false, &mut best_cpu, &mut best_ram);
+        assert_eq!(best_cpu.map(|(_, t)| t), Some(54.6));
+        assert_eq!(best_ram, Some(38.2));
     }
 }

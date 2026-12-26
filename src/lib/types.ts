@@ -3,6 +3,7 @@ export type NavSection =
   | "chat"
   | "files"
   | "system"
+  | "ollama"
   | "optimizer"
   | "automations"
   | "history"
