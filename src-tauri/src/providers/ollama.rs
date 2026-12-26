@@ -1,7 +1,7 @@
 use crate::error::{PomaError, PomaResult};
 use crate::providers::{
-    tokio_util_compat::CancelFlag, AIProvider, BoxFuture, ChatRequest, ModelCapabilities,
-    ModelInfo, ProviderStatus,
+    tokio_util_compat::CancelFlag, AIProvider, BoxFuture, ChatRequest, ChatStreamResult,
+    ModelCapabilities, ModelInfo, ProviderStatus, ToolCall,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -389,6 +389,8 @@ struct OllamaChatChunk {
 struct OllamaChunkMessage {
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 impl OllamaProvider {
@@ -813,12 +815,40 @@ impl AIProvider for OllamaProvider {
         })
     }
 
+    fn model_supports_tools(&self, model: &str) -> BoxFuture<'_, bool> {
+        let model_name = model.to_string();
+        Box::pin(async move {
+            let url = format!("{}/api/show", self.base_url);
+            let resp = self
+                .client
+                .post(&url)
+                .timeout(Duration::from_secs(4))
+                .json(&serde_json::json!({ "model": model_name }))
+                .send()
+                .await;
+            let Ok(r) = resp else {
+                return true;
+            };
+            if !r.status().is_success() {
+                return true;
+            }
+            let Ok(parsed) = r.json::<OllamaShowResp>().await else {
+                return true;
+            };
+            if parsed.capabilities.is_empty() {
+                // Older Ollama versions don't return `capabilities`; attempt tools with HTTP 400 fallback.
+                return true;
+            }
+            parsed.capabilities.iter().any(|c| c == "tools")
+        })
+    }
+
     fn stream_chat(
         &self,
         req: ChatRequest,
         mut cancel: CancelFlag,
         on_chunk: Box<dyn Fn(String, bool, Option<i64>, Option<i64>) + Send + Sync>,
-    ) -> BoxFuture<'_, PomaResult<(String, Option<i64>, Option<i64>)>> {
+    ) -> BoxFuture<'_, PomaResult<ChatStreamResult>> {
         Box::pin(async move {
             let started = Instant::now();
             let url = format!("{}/api/chat", self.base_url);
@@ -830,8 +860,18 @@ impl AIProvider for OllamaProvider {
             if let Some(temp) = req.temperature {
                 body["options"] = serde_json::json!({ "temperature": temp });
             }
+            let sent_tools = if let Some(ref tools) = req.tools {
+                if !tools.is_empty() {
+                    body["tools"] = serde_json::json!(tools);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
 
-            let resp = self
+            let mut resp = self
                 .client
                 .post(&url)
                 .json(&body)
@@ -841,6 +881,31 @@ impl AIProvider for OllamaProvider {
                     provider: "ollama".into(),
                     message: format!("Error al conectar con Ollama: {e}"),
                 })?;
+
+            // Transparent fallback if the model/server rejects native tools with HTTP 400
+            if !resp.status().is_success() && sent_tools && resp.status() == reqwest::StatusCode::BAD_REQUEST {
+                let err_txt = resp.text().await.unwrap_or_default();
+                if err_txt.to_lowercase().contains("tool") {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("tools");
+                    }
+                    resp = self
+                        .client
+                        .post(&url)
+                        .json(&body)
+                        .send()
+                        .await
+                        .map_err(|e| PomaError::Provider {
+                            provider: "ollama".into(),
+                            message: format!("Error al conectar con Ollama: {e}"),
+                        })?;
+                } else {
+                    return Err(PomaError::Provider {
+                        provider: "ollama".into(),
+                        message: format!("HTTP 400: {err_txt}"),
+                    });
+                }
+            }
 
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -854,6 +919,7 @@ impl AIProvider for OllamaProvider {
             let mut stream = resp.bytes_stream();
             let mut buffer = String::new();
             let mut full_text = String::new();
+            let mut collected_tool_calls: Vec<ToolCall> = Vec::new();
             let mut eval_count: Option<i64> = None;
             let mut duration_ms: Option<i64> = None;
 
@@ -884,7 +950,13 @@ impl AIProvider for OllamaProvider {
                                             message: err,
                                         });
                                     }
-                                    let delta = chunk.message.map(|m| m.content).unwrap_or_default();
+                                    let mut delta = String::new();
+                                    if let Some(msg) = chunk.message {
+                                        delta = msg.content;
+                                        if let Some(tcs) = msg.tool_calls {
+                                            collected_tool_calls.extend(tcs);
+                                        }
+                                    }
                                     if !delta.is_empty() {
                                         full_text.push_str(&delta);
                                     }
@@ -895,7 +967,12 @@ impl AIProvider for OllamaProvider {
                                             .map(|ns| (ns / 1_000_000) as i64)
                                             .or_else(|| Some(started.elapsed().as_millis() as i64));
                                         on_chunk(delta, true, eval_count, duration_ms);
-                                        return Ok((full_text, eval_count, duration_ms));
+                                        return Ok(ChatStreamResult {
+                                            content: full_text,
+                                            tool_calls: collected_tool_calls,
+                                            eval_count,
+                                            duration_ms,
+                                        });
                                     } else if !delta.is_empty() {
                                         on_chunk(delta, false, None, None);
                                     }
@@ -912,7 +989,12 @@ impl AIProvider for OllamaProvider {
 
             let elapsed = started.elapsed().as_millis() as i64;
             on_chunk(String::new(), true, eval_count, duration_ms.or(Some(elapsed)));
-            Ok((full_text, eval_count, duration_ms.or(Some(elapsed))))
+            Ok(ChatStreamResult {
+                content: full_text,
+                tool_calls: collected_tool_calls,
+                eval_count,
+                duration_ms: duration_ms.or(Some(elapsed)),
+            })
         })
     }
 }
@@ -920,6 +1002,7 @@ impl AIProvider for OllamaProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ChatMessagePayload;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -980,6 +1063,127 @@ mod tests {
         assert!(models[0].loaded);
         assert!(models[0].capabilities.tools);
         assert_eq!(models[0].capabilities.context_length, Some(131072));
+    }
+
+    #[tokio::test]
+    async fn test_ollama_stream_chat_collects_tool_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = concat!(
+                r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"write_file","arguments":{"path":"C:\\Docs\\nota.txt","content":"hola"}}}]},"done":false}"#,
+                "\n",
+                r#"{"message":{"role":"assistant","content":"Listo."},"done":true,"eval_count":12,"total_duration":250000000}"#,
+                "\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let provider = OllamaProvider::new(
+            "ollama-local".into(),
+            "Ollama Local".into(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        let res = provider
+            .stream_chat(
+                ChatRequest {
+                    model: "qwen2.5:7b".into(),
+                    messages: vec![ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Crea nota.txt".into(),
+                        tool_calls: None,
+                        tool_name: None,
+                    }],
+                    temperature: Some(0.2),
+                    tools: Some(vec![serde_json::json!({"type":"function","function":{"name":"write_file"}})]),
+                },
+                CancelFlag::new(),
+                Box::new(|_, _, _, _| {}),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.content, "Listo.");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].function.name, "write_file");
+        assert_eq!(res.tool_calls[0].function.arguments["content"], "hola");
+    }
+
+    #[tokio::test]
+    async fn test_ollama_stream_chat_falls_back_on_http_400_tools_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            // 1st request: reject tools with HTTP 400
+            if let Ok((mut s1, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s1.read(&mut buf).await.unwrap_or(0);
+                let req1 = String::from_utf8_lossy(&buf[..n]);
+                assert!(req1.contains("\"tools\""));
+                let err_body = r#"{"error":"registry.ollama.ai/library/tiny:latest does not support tools"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = s1.write_all(resp.as_bytes()).await;
+            }
+            // 2nd request: must NOT include tools
+            if let Ok((mut s2, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s2.read(&mut buf).await.unwrap_or(0);
+                let req2 = String::from_utf8_lossy(&buf[..n]);
+                assert!(!req2.contains("\"tools\""));
+                let ok_body = "{\"message\":{\"role\":\"assistant\",\"content\":\"Fallback OK\"},\"done\":true}\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                let _ = s2.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider = OllamaProvider::new(
+            "ollama-local".into(),
+            "Ollama Local".into(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        let res = provider
+            .stream_chat(
+                ChatRequest {
+                    model: "tiny:latest".into(),
+                    messages: vec![ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Hola".into(),
+                        tool_calls: None,
+                        tool_name: None,
+                    }],
+                    temperature: Some(0.2),
+                    tools: Some(vec![serde_json::json!({"type":"function","function":{"name":"read_file"}})]),
+                },
+                CancelFlag::new(),
+                Box::new(|_, _, _, _| {}),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.content, "Fallback OK");
+        assert!(res.tool_calls.is_empty());
     }
 
     #[tokio::test]

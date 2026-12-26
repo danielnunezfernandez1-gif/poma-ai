@@ -60,6 +60,138 @@ pub fn ensure_not_system_critical(path: &Path) -> PomaResult<()> {
     Ok(())
 }
 
+/// Removes Windows verbatim extended-length prefixes (`\\?\` and `\\?\UNC\`)
+/// so paths shown to the user/AI and persisted in SQLite are clean and consistent.
+pub fn clean_path_str(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+    if let Some(rest) = trimmed.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("\\\\?\\unc\\") {
+        return format!("\\\\{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("\\\\?\\") {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+pub fn clean_display_path(path: &Path) -> String {
+    clean_path_str(&path.to_string_lossy())
+}
+
+fn normalized_cmp_str(raw: &str) -> String {
+    let cleaned = clean_path_str(raw);
+    let unified = cleaned.replace('/', "\\").to_lowercase();
+    if unified.len() > 3 && unified.ends_with('\\') {
+        unified.trim_end_matches('\\').to_string()
+    } else if unified.len() > 1 && unified.ends_with('/') {
+        unified.trim_end_matches('/').to_string()
+    } else {
+        unified
+    }
+}
+
+/// Checks whether `raw_path` (with or without `\\?\`, trailing slash, or as a subfolder/file)
+/// is already covered by an authorized folder in `authorized` (respecting `require_write`).
+pub fn is_path_within_authorized(
+    raw_path: &str,
+    authorized: &[AuthorizedFolder],
+    require_write: bool,
+) -> bool {
+    let cleaned = clean_path_str(raw_path);
+    if cleaned.is_empty() {
+        return false;
+    }
+    if resolve_authorized_path(&cleaned, authorized, require_write).is_ok() {
+        return true;
+    }
+    let target = normalized_cmp_str(&cleaned);
+    for folder in authorized {
+        if require_write && folder.read_only {
+            continue;
+        }
+        let root = normalized_cmp_str(&folder.path);
+        if root.is_empty() {
+            continue;
+        }
+        if target == root
+            || target.starts_with(&format!("{root}\\"))
+            || target.starts_with(&format!("{root}/"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cleans and resolves a target path produced by an AI model.
+/// If the model emits a relative path, joins it with the matching folder label or the sole eligible folder.
+pub fn resolve_ai_target_path(
+    raw_path: &str,
+    authorized: &[AuthorizedFolder],
+    require_write: bool,
+) -> String {
+    let cleaned = clean_path_str(raw_path);
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    let p = Path::new(&cleaned);
+    let looks_win_abs = cleaned.len() >= 3
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':'
+        && (cleaned.as_bytes()[2] == b'\\' || cleaned.as_bytes()[2] == b'/');
+    if p.is_absolute() || looks_win_abs || cleaned.starts_with("\\\\") {
+        return cleaned;
+    }
+
+    let eligible: Vec<&AuthorizedFolder> = if require_write {
+        authorized.iter().filter(|f| !f.read_only).collect()
+    } else {
+        authorized.iter().collect()
+    };
+
+    let rel_norm = cleaned.replace('\\', "/");
+    let rel_trimmed = rel_norm.trim_start_matches("./").trim_start_matches('/');
+    let rel_lower = rel_trimmed.to_lowercase();
+
+    for folder in &eligible {
+        let lbl_lower = folder.label.trim().to_lowercase();
+        if !lbl_lower.is_empty() {
+            let prefix = format!("{lbl_lower}/");
+            if rel_lower == lbl_lower {
+                return clean_path_str(&folder.path);
+            }
+            if rel_lower.starts_with(&prefix) {
+                let sub = &rel_trimmed[prefix.len()..];
+                let base = clean_path_str(&folder.path);
+                let sep = if base.contains('\\') { "\\" } else { "/" };
+                let sub_native = if sep == "\\" {
+                    sub.replace('/', "\\")
+                } else {
+                    sub.to_string()
+                };
+                return format!("{}{sep}{sub_native}", base.trim_end_matches(['\\', '/']));
+            }
+        }
+    }
+
+    if eligible.len() == 1 {
+        let base = clean_path_str(&eligible[0].path);
+        let sep = if base.contains('\\') { "\\" } else { "/" };
+        let sub_native = if sep == "\\" {
+            rel_trimmed.replace('/', "\\")
+        } else {
+            rel_trimmed.to_string()
+        };
+        return format!("{}{sep}{sub_native}", base.trim_end_matches(['\\', '/']));
+    }
+
+    cleaned
+}
+
 /// Validates and canonicalizes a target path against the user's authorized folders.
 /// Defends against `..` traversal and symlink escapes for both existing and new files.
 pub fn resolve_authorized_path(
@@ -69,10 +201,11 @@ pub fn resolve_authorized_path(
 ) -> PomaResult<(PathBuf, AuthorizedFolder)> {
     if authorized.is_empty() {
         return Err(PomaError::PathDenied(
-            "No hay carpetas autorizadas. Autoriza una carpeta en Poma Files primero.".into(),
+            "No hay carpetas autorizadas. Autoriza una carpeta en Poma Guardian primero.".into(),
         ));
     }
-    let path = Path::new(raw_path.trim());
+    let cleaned_raw = clean_path_str(raw_path);
+    let path = Path::new(&cleaned_raw);
     if !path.is_absolute() {
         return Err(PomaError::PathDenied(
             "Las operaciones de archivo requieren rutas absolutas verificadas.".into(),
@@ -127,7 +260,7 @@ pub fn resolve_authorized_path(
 
     Err(PomaError::PathDenied(format!(
         "La ruta '{}' está fuera de las carpetas autorizadas.",
-        raw_path
+        cleaned_raw
     )))
 }
 
@@ -170,5 +303,57 @@ mod tests {
         let file = canon.join("a.txt");
         assert!(resolve_authorized_path(file.to_str().unwrap(), &allowed, false).is_ok());
         assert!(resolve_authorized_path(file.to_str().unwrap(), &allowed, true).is_err());
+    }
+
+    #[test]
+    fn test_clean_path_and_windows_prefix_matching() {
+        assert_eq!(clean_path_str(r"\\?\C:\Users\Daniel\Docs"), r"C:\Users\Daniel\Docs");
+        assert_eq!(clean_path_str(r"\\?\UNC\server\share\dir"), r"\\server\share\dir");
+        assert_eq!(clean_path_str(r#"`C:\Temp\hola.txt`"#), r"C:\Temp\hola.txt");
+
+        let allowed = vec![AuthorizedFolder {
+            id: "1".into(),
+            path: r"\\?\C:\Users\Daniel\Proyecto".into(),
+            label: "Proyecto".into(),
+            read_only: false,
+            created_at: "".into(),
+        }];
+        assert!(is_path_within_authorized(r"C:\Users\Daniel\Proyecto", &allowed, true));
+        assert!(is_path_within_authorized(r"C:\Users\Daniel\Proyecto\sub\a.txt", &allowed, true));
+        assert!(is_path_within_authorized(r"c:\users\daniel\proyecto\", &allowed, true));
+        assert!(!is_path_within_authorized(r"C:\Users\Daniel\ProyectoOtro", &allowed, true));
+
+        let ro_allowed = vec![AuthorizedFolder {
+            id: "2".into(),
+            path: r"C:\Users\Daniel\SoloLectura".into(),
+            label: "SoloLectura".into(),
+            read_only: true,
+            created_at: "".into(),
+        }];
+        assert!(is_path_within_authorized(r"C:\Users\Daniel\SoloLectura\doc.md", &ro_allowed, false));
+        assert!(!is_path_within_authorized(r"C:\Users\Daniel\SoloLectura\doc.md", &ro_allowed, true));
+    }
+
+    #[test]
+    fn test_resolve_ai_target_path_relative_and_label() {
+        let allowed = vec![AuthorizedFolder {
+            id: "1".into(),
+            path: r"C:\Users\Daniel\Trabajo".into(),
+            label: "Trabajo".into(),
+            read_only: false,
+            created_at: "".into(),
+        }];
+        assert_eq!(
+            resolve_ai_target_path("notas/hola.txt", &allowed, true),
+            r"C:\Users\Daniel\Trabajo\notas\hola.txt"
+        );
+        assert_eq!(
+            resolve_ai_target_path("trabajo/resumen.md", &allowed, true),
+            r"C:\Users\Daniel\Trabajo\resumen.md"
+        );
+        assert_eq!(
+            resolve_ai_target_path(r"\\?\C:\Otra\ruta.txt", &allowed, true),
+            r"C:\Otra\ruta.txt"
+        );
     }
 }

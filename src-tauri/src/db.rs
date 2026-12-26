@@ -308,6 +308,46 @@ impl Database {
             let _ = conn.execute("ALTER TABLE conversations ADD COLUMN folder_id TEXT", []);
             let _ = conn.execute("ALTER TABLE automation_definitions ADD COLUMN last_run_at TEXT", []);
             let _ = conn.execute("ALTER TABLE automation_definitions ADD COLUMN last_result TEXT", []);
+
+            // Clean legacy Windows verbatim prefix `\\?\` from authorized_folders.path
+            let prefixed_rows: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, path FROM authorized_folders WHERE path LIKE '\\\\?\\%'",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for (row_id, raw_path) in prefixed_rows {
+                let clean = if let Some(rest) = raw_path.strip_prefix("\\\\?\\UNC\\") {
+                    format!("\\\\{rest}")
+                } else if let Some(rest) = raw_path.strip_prefix("\\\\?\\unc\\") {
+                    format!("\\\\{rest}")
+                } else if let Some(rest) = raw_path.strip_prefix("\\\\?\\") {
+                    rest.to_string()
+                } else {
+                    raw_path
+                };
+                let existing_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM authorized_folders WHERE path = ?1 AND id != ?2",
+                        params![clean, row_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if existing_id.is_some() {
+                    let _ = conn.execute(
+                        "DELETE FROM authorized_folders WHERE id = ?1",
+                        params![row_id],
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "UPDATE authorized_folders SET path = ?1 WHERE id = ?2",
+                        params![clean, row_id],
+                    );
+                }
+            }
             Ok(())
         })
     }
@@ -943,17 +983,26 @@ impl Database {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO authorized_folders (id, path, label, read_only, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(path) DO UPDATE SET
+                    read_only = excluded.read_only,
+                    label = CASE WHEN excluded.label != '' THEN excluded.label ELSE authorized_folders.label END",
                 params![id, canonical_path, lbl, if read_only { 1 } else { 0 }, now],
             )?;
-            Ok(())
-        })?;
-        Ok(AuthorizedFolder {
-            id,
-            path: canonical_path.to_string(),
-            label: lbl,
-            read_only,
-            created_at: now,
+            let row = conn.query_row(
+                "SELECT id, path, label, read_only, created_at FROM authorized_folders WHERE path = ?1",
+                params![canonical_path],
+                |row| {
+                    Ok(AuthorizedFolder {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        label: row.get(2)?,
+                        read_only: row.get::<_, i64>(3)? != 0,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )?;
+            Ok(row)
         })
     }
 

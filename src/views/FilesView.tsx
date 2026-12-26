@@ -422,8 +422,14 @@ export function FilesView() {
                 >
                   <Folder className="h-3.5 w-3.5 text-emerald-400" />
                   <span className="font-medium">{f.label}</span>
-                  {f.read_only && (
-                    <span className="text-[10px] text-amber-300">(RO)</span>
+                  {f.read_only ? (
+                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300 border border-amber-500/25">
+                      Solo lectura
+                    </span>
+                  ) : (
+                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300 border border-emerald-500/25">
+                      Lectura/Escritura
+                    </span>
                   )}
                   <button
                     type="button"

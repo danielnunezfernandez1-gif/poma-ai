@@ -214,6 +214,15 @@ export interface AiWriteRequestEvent {
   auth: PendingAuthorization;
 }
 
+export interface AiActionRequestEvent {
+  conversation_id: string;
+  kind: "write" | "mkdir" | "move" | "delete";
+  file_path: string;
+  destination_path?: string | null;
+  content?: string | null;
+  auth: PendingAuthorization;
+}
+
 export interface ToolPermission {
   tool_name: string;
   mode: "ask" | "allow" | "deny";

@@ -888,7 +888,7 @@ export function ChatView() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveSection("settings")}
+                onClick={() => setActiveSection("ollama")}
                 className="underline hover:text-amber-100"
               >
                 Configurar

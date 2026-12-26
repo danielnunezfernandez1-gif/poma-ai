@@ -1,6 +1,6 @@
 use crate::db::{AuthorizedFolder, Database};
 use crate::error::{PomaError, PomaResult};
-use crate::guardian::path_guard::{resolve_authorized_path, validate_folder_to_authorize};
+use crate::guardian::path_guard::{clean_display_path, resolve_authorized_path, validate_folder_to_authorize};
 use crate::guardian::policy::{detect_injection_signals, RiskLevel};
 use crate::guardian::{GuardianEngine, PendingAuthorization};
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ impl FilesService {
         read_only: bool,
     ) -> PomaResult<AuthorizedFolder> {
         let canon = validate_folder_to_authorize(path)?;
-        let canon_str = canon.to_string_lossy().to_string();
+        let canon_str = clean_display_path(&canon);
         let rec = self.db.add_authorized_folder(&canon_str, label, read_only)?;
         self.guardian.record_execution(
             "files.policy",
@@ -74,7 +74,7 @@ impl FilesService {
             "executed",
             &format!(
                 "Carpeta autorizada ({}): {}",
-                if read_only { "solo lectura" } else { "lectura y escritura con confirmación" },
+                if read_only { "solo lectura" } else { "lectura y escritura" },
                 canon_str
             ),
             None,
@@ -436,6 +436,146 @@ impl FilesService {
         );
         Ok(backup.id)
     }
+
+    pub fn request_create_directory(&self, dir_path: &str) -> PomaResult<PendingAuthorization> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(dir_path, &authorized, true)?;
+        let canon_str = clean_display_path(&canon);
+        let params_json = serde_json::json!({ "mkdir": true, "path": canon_str }).to_string();
+        let name = canon
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        self.guardian.request_authorization(
+            "files.write",
+            "mkdir",
+            &canon_str,
+            &format!("Crear carpeta {name}"),
+            vec!["Se creará la carpeta (y subcarpetas intermedias si faltan) dentro de la ruta autorizada.".into()],
+            None,
+            RiskLevel::Low,
+            params_json,
+        )
+    }
+
+    pub fn execute_create_directory(&self, auth_id: &str, dir_path: &str) -> PomaResult<()> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(dir_path, &authorized, true)?;
+        let canon_str = clean_display_path(&canon);
+        let params_json = serde_json::json!({ "mkdir": true, "path": canon_str }).to_string();
+
+        let op_hash = self
+            .guardian
+            .consume_authorization(auth_id, "files.write", "mkdir", &canon_str, &params_json)?;
+
+        std::fs::create_dir_all(&canon)?;
+        self.guardian.record_execution(
+            "files.write",
+            "mkdir",
+            Some(&canon_str),
+            &op_hash,
+            RiskLevel::Low,
+            "executed",
+            &format!("Carpeta creada correctamente: {canon_str}"),
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn request_move_file(
+        &self,
+        src_path: &str,
+        dst_path: &str,
+    ) -> PomaResult<PendingAuthorization> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (src_canon, _) = resolve_authorized_path(src_path, &authorized, true)?;
+        let (dst_canon, _) = resolve_authorized_path(dst_path, &authorized, true)?;
+        if !src_canon.exists() {
+            return Err(PomaError::NotFound(format!(
+                "El origen no existe: {}",
+                clean_display_path(&src_canon)
+            )));
+        }
+        let src_str = clean_display_path(&src_canon);
+        let dst_str = clean_display_path(&dst_canon);
+        let params_json = serde_json::json!({ "src": src_str, "dst": dst_str }).to_string();
+        let mut consequences = vec![
+            format!("Origen: {src_str}"),
+            format!("Destino: {dst_str}"),
+        ];
+        if dst_canon.exists() && dst_canon.is_file() {
+            consequences.push("El destino ya existe; se creará una copia de seguridad SHA-256 antes de sobrescribirlo.".into());
+        }
+
+        self.guardian.request_authorization(
+            "files.move",
+            "move",
+            &dst_str,
+            &format!(
+                "Mover/renombrar {} → {}",
+                src_canon.file_name().unwrap_or_default().to_string_lossy(),
+                dst_canon.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            consequences,
+            None,
+            RiskLevel::Medium,
+            params_json,
+        )
+    }
+
+    pub fn execute_move_file(
+        &self,
+        auth_id: &str,
+        src_path: &str,
+        dst_path: &str,
+    ) -> PomaResult<Option<String>> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (src_canon, _) = resolve_authorized_path(src_path, &authorized, true)?;
+        let (dst_canon, _) = resolve_authorized_path(dst_path, &authorized, true)?;
+        let src_str = clean_display_path(&src_canon);
+        let dst_str = clean_display_path(&dst_canon);
+        let params_json = serde_json::json!({ "src": src_str, "dst": dst_str }).to_string();
+
+        let op_hash = self
+            .guardian
+            .consume_authorization(auth_id, "files.move", "move", &dst_str, &params_json)?;
+
+        let backup_id = if dst_canon.exists() && dst_canon.is_file() {
+            Some(self.guardian.create_backup(&dst_canon, None)?.id)
+        } else {
+            None
+        };
+
+        if let Some(parent) = dst_canon.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        if let Err(_rename_err) = std::fs::rename(&src_canon, &dst_canon) {
+            // Fallback across volumes/filesystems for regular files
+            if src_canon.is_file() {
+                std::fs::copy(&src_canon, &dst_canon)?;
+                std::fs::remove_file(&src_canon)?;
+            } else {
+                return Err(PomaError::Io(
+                    "No se pudo mover el directorio (posible cruce de unidad).".into(),
+                ));
+            }
+        }
+
+        self.guardian.record_execution(
+            "files.move",
+            "move",
+            Some(&dst_str),
+            &op_hash,
+            RiskLevel::Medium,
+            "executed",
+            &format!("Movido/renombrado: {src_str} → {dst_str}"),
+            backup_id.as_deref(),
+        );
+        Ok(backup_id)
+    }
 }
 
 #[cfg(test)]
@@ -493,5 +633,44 @@ mod tests {
         assert!(!target.exists());
         guardian.restore_backup(&del_bak).unwrap();
         assert!(target.exists());
+    }
+
+    #[test]
+    fn test_authorized_mkdir_and_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("fm.sqlite")).unwrap());
+        let guardian = Arc::new(GuardianEngine::new(db.clone(), dir.path()).unwrap());
+        let files = FilesService::new(db, guardian.clone());
+
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        files
+            .authorize_folder(work.to_str().unwrap(), "Work", false)
+            .unwrap();
+
+        let sub = work.join("sub").join("nested");
+        let mk_req = files.request_create_directory(sub.to_str().unwrap()).unwrap();
+        guardian
+            .approve_authorization(&mk_req.id, &mk_req.operation_hash)
+            .unwrap();
+        files
+            .execute_create_directory(&mk_req.id, sub.to_str().unwrap())
+            .unwrap();
+        assert!(sub.is_dir());
+
+        let src = work.join("a.txt");
+        let dst = sub.join("b.txt");
+        std::fs::write(&src, "contenido").unwrap();
+        let mv_req = files
+            .request_move_file(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        guardian
+            .approve_authorization(&mv_req.id, &mv_req.operation_hash)
+            .unwrap();
+        files
+            .execute_move_file(&mv_req.id, src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "contenido");
     }
 }

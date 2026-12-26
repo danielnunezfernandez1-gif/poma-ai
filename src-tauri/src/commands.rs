@@ -166,7 +166,7 @@ pub fn create_conversation(
         &t,
         &provider_id,
         &model_id,
-        "",
+        crate::chat::DEFAULT_SYSTEM_PROMPT,
         project_id.as_deref(),
         folder_id.as_deref(),
     )
@@ -352,6 +352,42 @@ pub fn execute_delete_file(
     file_path: String,
 ) -> PomaResult<String> {
     state.files.execute_delete_file(&auth_id, &file_path)
+}
+
+#[tauri::command]
+pub fn request_create_directory(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> PomaResult<PendingAuthorization> {
+    state.files.request_create_directory(&dir_path)
+}
+
+#[tauri::command]
+pub fn execute_create_directory(
+    state: State<'_, AppState>,
+    auth_id: String,
+    dir_path: String,
+) -> PomaResult<()> {
+    state.files.execute_create_directory(&auth_id, &dir_path)
+}
+
+#[tauri::command]
+pub fn request_move_file(
+    state: State<'_, AppState>,
+    src_path: String,
+    dst_path: String,
+) -> PomaResult<PendingAuthorization> {
+    state.files.request_move_file(&src_path, &dst_path)
+}
+
+#[tauri::command]
+pub fn execute_move_file(
+    state: State<'_, AppState>,
+    auth_id: String,
+    src_path: String,
+    dst_path: String,
+) -> PomaResult<Option<String>> {
+    state.files.execute_move_file(&auth_id, &src_path, &dst_path)
 }
 
 // --- Poma Guardian ---

@@ -91,9 +91,35 @@ pub struct ProviderStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolFunctionCall {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub function: ToolFunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatStreamResult {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub eval_count: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessagePayload {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +127,8 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessagePayload>,
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,10 +150,13 @@ pub trait AIProvider: Send + Sync {
 
     fn check_status(&self) -> BoxFuture<'_, ProviderStatus>;
     fn list_models(&self) -> BoxFuture<'_, PomaResult<Vec<ModelInfo>>>;
+    fn model_supports_tools(&self, _model: &str) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
     fn stream_chat(
         &self,
         req: ChatRequest,
         cancel: CancelFlag,
         on_chunk: Box<dyn Fn(String, bool, Option<i64>, Option<i64>) + Send + Sync>,
-    ) -> BoxFuture<'_, PomaResult<(String, Option<i64>, Option<i64>)>>;
+    ) -> BoxFuture<'_, PomaResult<ChatStreamResult>>;
 }

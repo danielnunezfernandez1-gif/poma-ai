@@ -101,7 +101,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ollamaPulls, setOllamaPulls] = useState<Record<string, OllamaPullProgress>>({});
   const [monitoringIntervalMs, setMonitoringIntervalState] = useState<number>(3000);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [guardianPrompt, setGuardianPrompt] = useState<GuardianPromptState | null>(null);
+  const [guardianQueue, setGuardianQueue] = useState<GuardianPromptState[]>([]);
+  const guardianPrompt = guardianQueue[0] ?? null;
   const [activeGenerations, setActiveGenerations] = useState<Record<string, ActiveGeneration>>({});
   const [systemAlerts, setSystemAlerts] = useState<SystemAlert[]>([]);
   const [pendingFolderRequests, setPendingFolderRequests] = useState<FolderAccessRequestRecord[]>([]);
@@ -283,7 +284,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const confirmWithGuardian = useCallback((auth: PendingAuthorization): Promise<boolean> => {
     return new Promise((resolve) => {
-      setGuardianPrompt({ auth, resolve });
+      setGuardianQueue((prev) => [...prev, { auth, resolve }]);
     });
   }, []);
 
@@ -291,7 +292,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (approved: boolean) => {
       if (!guardianPrompt) return;
       const { auth, resolve } = guardianPrompt;
-      setGuardianPrompt(null);
+      setGuardianQueue((prev) => prev.slice(1));
       try {
         if (approved) {
           await api.approveAuthorization(auth.id, auth.operation_hash);
@@ -447,8 +448,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         try {
           await api.executeWriteFile(ev.auth.id, ev.file_path, ev.content);
           pushToast("success", `Archivo creado/guardado: ${ev.file_path}`);
+          void refreshOverview();
         } catch (err) {
           pushToast("error", `Error al escribir archivo: ${formatShortError(err)}`);
+        }
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onAiActionRequest(async (ev) => {
+        const ok = await confirmWithGuardian(ev.auth);
+        if (!ok) return;
+        try {
+          if (ev.kind === "write") {
+            await api.executeWriteFile(ev.auth.id, ev.file_path, ev.content ?? "");
+            pushToast("success", `Archivo creado/guardado: ${ev.file_path}`);
+          } else if (ev.kind === "mkdir") {
+            await api.executeCreateDirectory(ev.auth.id, ev.file_path);
+            pushToast("success", `Carpeta creada: ${ev.file_path}`);
+          } else if (ev.kind === "move" && ev.destination_path) {
+            await api.executeMoveFile(ev.auth.id, ev.file_path, ev.destination_path);
+            pushToast("success", `Movido/renombrado: ${ev.file_path} → ${ev.destination_path}`);
+          } else if (ev.kind === "delete") {
+            await api.executeDeleteFile(ev.auth.id, ev.file_path);
+            pushToast("success", `Archivo eliminado (con copia recuperable): ${ev.file_path}`);
+          }
+          void refreshOverview();
+        } catch (err) {
+          pushToast("error", `Error en operación de archivo: ${formatShortError(err)}`);
         }
       })
       .then((u) => unlisteners.push(u));
@@ -481,7 +508,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [nativeReady, endGeneration, pushToast, confirmWithGuardian]);
+  }, [nativeReady, endGeneration, pushToast, confirmWithGuardian, refreshOverview]);
 
   const ollamaStatus = useMemo(
     () => providerStatuses.find((s) => s.kind === "ollama") ?? null,

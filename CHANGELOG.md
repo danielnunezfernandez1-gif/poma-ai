@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.2] — 2026-12-26
+### Correcciones críticas de Poma Guardian y herramientas de archivo
+- **Tool Calling nativo en Ollama (`/api/chat` `tools` y `tool_calls`)**: Poma AI ahora envía herramientas reales (`list_directory`, `read_file`, `write_file`, `create_directory`, `move_file`, `delete_file` y `request_folder_access`) a los modelos compatibles, con bucle agéntico de hasta 5 rondas y *fallback* automático transparente (HTTP 400) para modelos pequeños sin soporte nativo de herramientas.
+- **System prompt corregido en conversaciones nuevas y existentes**: `create_conversation` enviaba un `system_prompt` vacío; ahora todas las conversaciones reciben instrucciones claras indicando que Poma AI SÍ puede crear, editar, mover y eliminar archivos mediante Poma Guardian, sin pedir confirmación ni motivo por el chat cuando una carpeta ya está autorizada.
+- **Limpieza del prefijo `\\?\` de Windows**: las rutas almacenadas en SQLite y enviadas al modelo ahora se normalizan (`C:\...` en vez de `\\?\C:\...`) con migración automática en bases de datos existentes y comprobación insensible a mayúsculas/subcarpetas.
+- **Nuevas operaciones reales desde el Chat**: además de crear/editar/eliminar archivos, el modelo ya puede crear carpetas (`create_directory`) y mover/renombrar archivos (`move_file`) bajo autorización y copias de seguridad SHA-256 de Poma Guardian.
+- **Cola FIFO en ventana de Poma Guardian**: cuando el modelo propone múltiples operaciones en un mismo turno, ahora se muestran en cola secuencial sin perder ninguna.
+- **Permisos visibles y upsert de carpetas**: las etiquetas de Poma Guardian indican claramente `Lectura/Escritura` o `Solo lectura`, y aprobar escritura sobre una carpeta previamente de solo lectura actualiza su permiso correctamente.
+- **Enlace del banner de Ollama actualizado**: el botón *Configurar* del chat cuando Ollama está desconectado ahora abre directamente la nueva pestaña **Proveedor local**.
+
 ## [0.4.1] — 2026-12-26
 ### Novedades y correcciones
 - **Nueva pestaña «Proveedor local» debajo de Sistema**: toda la gestión de Ollama (estado, URL, Ejecutar/Cerrar, recomendador por hardware, catálogo por categorías, descargas con pausa/reanudar y borrado de modelos) pasa de Configuración a su propia pestaña dedicada en la barra lateral.

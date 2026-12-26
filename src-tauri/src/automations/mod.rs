@@ -338,13 +338,16 @@ impl AutomationsService {
                             messages: vec![ChatMessagePayload {
                                 role: "user".into(),
                                 content: prompt,
+                                tool_calls: None,
+                                tool_name: None,
                             }],
                             temperature: Some(0.4),
+                            tools: None,
                         };
                         let cancel = CancelFlag::new();
                         match provider.stream_chat(req, cancel, Box::new(|_, _, _, _| {})).await {
-                            Ok((acc, _, _)) => {
-                                let preview: String = acc.chars().take(240).collect();
+                            Ok(res) => {
+                                let preview: String = res.content.chars().take(240).collect();
                                 outputs.push(format!("IA ({model_id}): {preview}"));
                             }
                             Err(e) => outputs.push(format!("Error IA ({model_id}): {e}")),

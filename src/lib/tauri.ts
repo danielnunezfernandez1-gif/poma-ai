@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  AiActionRequestEvent,
   AiWriteRequestEvent,
   AppOverview,
   AuditLogEntry,
@@ -165,6 +166,10 @@ export const api = {
     call<PendingAuthorization>("request_delete_file", { filePath }),
   executeDeleteFile: (authId: string, filePath: string) =>
     call<string>("execute_delete_file", { authId, filePath }),
+  executeCreateDirectory: (authId: string, dirPath: string) =>
+    call<void>("execute_create_directory", { authId, dirPath }),
+  executeMoveFile: (authId: string, srcPath: string, dstPath: string) =>
+    call<string | null>("execute_move_file", { authId, srcPath, dstPath }),
 
   listToolPermissions: () => call<ToolPermission[]>("list_tool_permissions"),
   setToolPermission: (toolName: string, mode: "ask" | "allow" | "deny") =>
@@ -252,6 +257,10 @@ export const api = {
   onAiWriteRequest: (cb: (ev: AiWriteRequestEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<AiWriteRequestEvent>("poma://ai-write-request", (e) => cb(e.payload));
+  },
+  onAiActionRequest: (cb: (ev: AiActionRequestEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<AiActionRequestEvent>("poma://ai-action-request", (e) => cb(e.payload));
   },
   onOllamaPullProgress: (cb: (ev: OllamaPullProgress) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
