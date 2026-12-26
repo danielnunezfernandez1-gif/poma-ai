@@ -1,0 +1,341 @@
+export type NavSection =
+  | "home"
+  | "chat"
+  | "files"
+  | "system"
+  | "optimizer"
+  | "automations"
+  | "history"
+  | "version"
+  | "settings";
+
+export interface AppOverview {
+  name: string;
+  version: string;
+  platform: string;
+  arch: string;
+  counts: {
+    conversations: number;
+    messages: number;
+    audit_entries: number;
+    authorized_folders: number;
+    backups: number;
+    db_size_bytes: number;
+  };
+  settings: Record<string, string>;
+}
+
+export interface ProviderConfig {
+  id: string;
+  kind: string;
+  name: string;
+  base_url: string;
+  is_enabled: boolean;
+  is_default: boolean;
+  updated_at: string;
+}
+
+export interface ModelCapabilities {
+  vision: boolean;
+  tools: boolean;
+  thinking: boolean;
+  completion: boolean;
+  context_length: number | null;
+  parameter_size: string | null;
+  quantization: string | null;
+  family: string | null;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  provider_id: string;
+  provider_kind: string;
+  size_bytes: number | null;
+  modified_at: string | null;
+  available: boolean;
+  loaded: boolean;
+  vram_bytes: number | null;
+  capabilities: ModelCapabilities;
+}
+
+export interface ProviderStatus {
+  provider_id: string;
+  kind: string;
+  name: string;
+  base_url: string;
+  installed: boolean | null;
+  running: boolean;
+  reachable: boolean;
+  version: string | null;
+  model_count: number;
+  error: string | null;
+  checked_at: string;
+}
+
+export interface ExternalProviderDescriptor {
+  kind: string;
+  display_name: string;
+  status: string;
+  description: string;
+  supports_streaming: boolean;
+  supports_tools: boolean;
+}
+
+export interface DiscoveryResponse {
+  statuses: ProviderStatus[];
+  models: ModelInfo[];
+  external_adapters: ExternalProviderDescriptor[];
+}
+
+export interface ConversationRecord {
+  id: string;
+  title: string;
+  provider_id: string;
+  model_id: string;
+  system_prompt: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface MessageRecord {
+  id: string;
+  conversation_id: string;
+  role: "user" | "assistant" | "system";
+  kind: "response" | "plan" | "proposal" | "execution" | "error";
+  content: string;
+  model_id: string | null;
+  eval_count: number | null;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+export interface ChatStreamChunk {
+  conversation_id: string;
+  delta: string;
+  done: boolean;
+  eval_count: number | null;
+  duration_ms: number | null;
+  model: string;
+}
+
+export interface AuthorizedFolder {
+  id: string;
+  path: string;
+  label: string;
+  read_only: boolean;
+  created_at: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_epoch: number | null;
+  extension: string | null;
+}
+
+export interface FileReadResult {
+  path: string;
+  content: string;
+  size_bytes: number;
+  truncated: boolean;
+  untrusted_warning: boolean;
+  injection_signals: string[];
+}
+
+export interface ProjectAnalysis {
+  root_path: string;
+  total_files: number;
+  total_dirs: number;
+  total_size_bytes: number;
+  languages: Record<string, number>;
+  manifests: string[];
+}
+
+export type RiskLevel = "low" | "medium" | "high" | "critical";
+
+export interface PendingAuthorization {
+  id: string;
+  tool: string;
+  action: string;
+  target_path: string;
+  summary: string;
+  consequences: string[];
+  diff_preview: string | null;
+  risk_level: RiskLevel;
+  requires_enhanced_confirm: boolean;
+  operation_hash: string;
+  params_json: string;
+  created_at: string;
+  expires_at: string;
+  approved: boolean;
+}
+
+export interface ToolPermission {
+  tool_name: string;
+  mode: "ask" | "deny";
+  updated_at: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  tool: string;
+  action: string;
+  target_path: string | null;
+  operation_hash: string;
+  risk_level: string;
+  status: string;
+  summary: string;
+  detail_json: string | null;
+  backup_id: string | null;
+}
+
+export interface BackupRecord {
+  id: string;
+  audit_id: string | null;
+  original_path: string;
+  backup_path: string;
+  sha256: string;
+  size_bytes: number;
+  created_at: string;
+  restored_at: string | null;
+}
+
+export interface CpuMetrics {
+  brand: string;
+  core_count: number;
+  usage_percent: number;
+  frequency_mhz: number | null;
+  temperature_c: number | null;
+}
+
+export interface GpuMetrics {
+  name: string;
+  usage_percent: number | null;
+  vram_used_bytes: number | null;
+  vram_total_bytes: number | null;
+  temperature_c: number | null;
+  power_watts: number | null;
+  clock_mhz: number | null;
+  driver_version: string | null;
+  source: string;
+}
+
+export interface MemoryMetrics {
+  used_bytes: number;
+  available_bytes: number;
+  total_bytes: number;
+  swap_used_bytes: number;
+  swap_total_bytes: number;
+  usage_percent: number;
+}
+
+export interface DiskMetrics {
+  name: string;
+  mount_point: string;
+  file_system: string;
+  total_bytes: number;
+  available_bytes: number;
+  usage_percent: number;
+  is_removable: boolean;
+}
+
+export interface ProcessEntry {
+  pid: number;
+  name: string;
+  cpu_percent: number;
+  memory_bytes: number;
+}
+
+export interface SoftwareSummary {
+  os_name: string;
+  os_version: string;
+  kernel_version: string;
+  host_name: string;
+  uptime_seconds: number;
+  startup_items: string[];
+  installed_apps_count: number | null;
+  installed_apps_sample: string[];
+  note: string;
+}
+
+export interface SystemSnapshot {
+  timestamp: string;
+  platform: string;
+  cpu: CpuMetrics;
+  gpus: GpuMetrics[];
+  memory: MemoryMetrics;
+  disks: DiskMetrics[];
+  top_processes: ProcessEntry[];
+  process_count: number;
+  software: SoftwareSummary;
+}
+
+export interface OptimizationFinding {
+  id: string;
+  category: "confirmed" | "possible" | "general";
+  severity: "high" | "medium" | "low";
+  title: string;
+  diagnosis: string;
+  evidence: string;
+  proposed_change: string;
+  expected_benefit: string;
+  risks: string;
+  reversible: boolean;
+  requires_authorization: boolean;
+}
+
+export interface AutomationCapabilityInfo {
+  version_target: string;
+  execution_enabled: boolean;
+  supported_triggers: string[];
+  security_requirement: string;
+  definitions: Array<{
+    id: string;
+    name: string;
+    description: string;
+    trigger_spec: string;
+    enabled: boolean;
+    status: string;
+  }>;
+}
+
+export interface VersionInfo {
+  app_name: string;
+  current_version: string;
+  platform: string;
+  arch: string;
+  channel: string;
+  endpoint: string;
+  pubkey_configured: boolean;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  status: "up_to_date" | "update_available" | "not_configured" | "unreachable";
+  next_version: string | null;
+  release_date: string | null;
+  release_notes: string | null;
+  can_install_in_app: boolean;
+  endpoint: string;
+  checked_at: string;
+  message: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "installing" | "ready";
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+}
+
+export interface UpdateInstallResult {
+  installed_version: string;
+  requires_restart: boolean;
+  message: string;
+}

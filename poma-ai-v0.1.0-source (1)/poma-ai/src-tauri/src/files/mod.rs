@@ -1,0 +1,497 @@
+use crate::db::{AuthorizedFolder, Database};
+use crate::error::{PomaError, PomaResult};
+use crate::guardian::path_guard::{resolve_authorized_path, validate_folder_to_authorize};
+use crate::guardian::policy::{detect_injection_signals, RiskLevel};
+use crate::guardian::{GuardianEngine, PendingAuthorization};
+use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use walkdir::WalkDir;
+
+const MAX_READ_BYTES: u64 = 512 * 1024; // 512 KB cap to keep RAM light
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_epoch: Option<u64>,
+    pub extension: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReadResult {
+    pub path: String,
+    pub content: String,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub untrusted_warning: bool,
+    pub injection_signals: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectAnalysis {
+    pub root_path: String,
+    pub total_files: usize,
+    pub total_dirs: usize,
+    pub total_size_bytes: u64,
+    pub languages: HashMap<String, usize>,
+    pub manifests: Vec<String>,
+}
+
+pub struct FilesService {
+    db: Arc<Database>,
+    guardian: Arc<GuardianEngine>,
+}
+
+impl FilesService {
+    pub fn new(db: Arc<Database>, guardian: Arc<GuardianEngine>) -> Self {
+        Self { db, guardian }
+    }
+
+    pub fn list_authorized_folders(&self) -> PomaResult<Vec<AuthorizedFolder>> {
+        self.db.list_authorized_folders()
+    }
+
+    pub fn authorize_folder(
+        &self,
+        path: &str,
+        label: &str,
+        read_only: bool,
+    ) -> PomaResult<AuthorizedFolder> {
+        let canon = validate_folder_to_authorize(path)?;
+        let canon_str = canon.to_string_lossy().to_string();
+        let rec = self.db.add_authorized_folder(&canon_str, label, read_only)?;
+        self.guardian.record_execution(
+            "files.policy",
+            "authorize_folder",
+            Some(&canon_str),
+            "",
+            RiskLevel::Medium,
+            "executed",
+            &format!(
+                "Carpeta autorizada ({}): {}",
+                if read_only { "solo lectura" } else { "lectura y escritura con confirmación" },
+                canon_str
+            ),
+            None,
+        );
+        Ok(rec)
+    }
+
+    pub fn remove_authorized_folder(&self, id: &str) -> PomaResult<()> {
+        self.db.remove_authorized_folder(id)?;
+        self.guardian.record_execution(
+            "files.policy",
+            "revoke_folder",
+            None,
+            "",
+            RiskLevel::Low,
+            "executed",
+            "Carpeta eliminada de la lista de autorizadas",
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn list_directory(&self, dir_path: &str) -> PomaResult<Vec<FileEntry>> {
+        self.guardian.ensure_tool_allowed("files.read")?;
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(dir_path, &authorized, false)?;
+        if !canon.is_dir() {
+            return Err(PomaError::Validation("La ruta no es un directorio".into()));
+        }
+
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&canon)? {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let p = entry.path();
+            let modified_epoch = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            entries.push(FileEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: p.to_string_lossy().into_owned(),
+                is_dir: meta.is_dir(),
+                size_bytes: meta.len(),
+                modified_epoch,
+                extension: p.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase()),
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    pub fn search_files(&self, root_path: &str, query: &str, limit: usize) -> PomaResult<Vec<FileEntry>> {
+        self.guardian.ensure_tool_allowed("files.read")?;
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(root_path, &authorized, false)?;
+        let q = query.trim().to_lowercase();
+        let max_results = limit.clamp(1, 200);
+        let mut results = Vec::new();
+
+        for entry in WalkDir::new(&canon)
+            .max_depth(6)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != "node_modules" && name != ".git" && name != "target"
+            })
+            .filter_map(Result::ok)
+        {
+            if entry.depth() == 0 {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if q.is_empty() || name.to_lowercase().contains(&q) {
+                let meta = entry.metadata().ok();
+                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                results.push(FileEntry {
+                    name: name.into_owned(),
+                    path: entry.path().to_string_lossy().into_owned(),
+                    is_dir,
+                    size_bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    modified_epoch: meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()),
+                    extension: entry
+                        .path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_lowercase()),
+                });
+                if results.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn read_file(&self, file_path: &str) -> PomaResult<FileReadResult> {
+        self.guardian.ensure_tool_allowed("files.read")?;
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(file_path, &authorized, false)?;
+        if !canon.is_file() {
+            return Err(PomaError::Validation("La ruta no es un archivo regular".into()));
+        }
+
+        let meta = std::fs::metadata(&canon)?;
+        let size_bytes = meta.len();
+        let bytes = std::fs::read(&canon)?;
+        let truncated = bytes.len() as u64 > MAX_READ_BYTES;
+        let slice = if truncated {
+            &bytes[..MAX_READ_BYTES as usize]
+        } else {
+            &bytes[..]
+        };
+        let content = String::from_utf8_lossy(slice).into_owned();
+        let signals: Vec<String> = detect_injection_signals(&content)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        Ok(FileReadResult {
+            path: canon.to_string_lossy().into_owned(),
+            content,
+            size_bytes,
+            truncated,
+            untrusted_warning: !signals.is_empty(),
+            injection_signals: signals,
+        })
+    }
+
+    pub fn analyze_project(&self, root_path: &str) -> PomaResult<ProjectAnalysis> {
+        self.guardian.ensure_tool_allowed("files.read")?;
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(root_path, &authorized, false)?;
+
+        let mut total_files = 0usize;
+        let mut total_dirs = 0usize;
+        let mut total_size_bytes = 0u64;
+        let mut languages: HashMap<String, usize> = HashMap::new();
+        let mut manifests = Vec::new();
+        let known_manifests = [
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "requirements.txt",
+            "go.mod",
+            "pom.xml",
+            "CMakeLists.txt",
+            "tauri.conf.json",
+        ];
+
+        for entry in WalkDir::new(&canon)
+            .max_depth(6)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                let n = e.file_name().to_string_lossy();
+                n != "node_modules" && n != ".git" && n != "target" && n != "dist"
+            })
+            .filter_map(Result::ok)
+        {
+            if entry.depth() == 0 {
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                total_dirs += 1;
+            } else if entry.file_type().is_file() {
+                total_files += 1;
+                if let Ok(m) = entry.metadata() {
+                    total_size_bytes += m.len();
+                }
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if known_manifests.contains(&fname.as_str()) {
+                    manifests.push(entry.path().to_string_lossy().into_owned());
+                }
+                if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                    let lang = match ext.to_lowercase().as_str() {
+                        "rs" => "Rust",
+                        "ts" | "tsx" => "TypeScript",
+                        "js" | "jsx" => "JavaScript",
+                        "py" => "Python",
+                        "json" => "JSON",
+                        "md" => "Markdown",
+                        "css" | "scss" => "CSS",
+                        "html" => "HTML",
+                        "toml" | "yaml" | "yml" => "Config",
+                        "sql" => "SQL",
+                        "ps1" | "bat" | "sh" => "Shell/Script",
+                        _ => "Otros",
+                    };
+                    *languages.entry(lang.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        Ok(ProjectAnalysis {
+            root_path: canon.to_string_lossy().into_owned(),
+            total_files,
+            total_dirs,
+            total_size_bytes,
+            languages,
+            manifests,
+        })
+    }
+
+    pub fn request_write_file(
+        &self,
+        file_path: &str,
+        new_content: &str,
+    ) -> PomaResult<PendingAuthorization> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
+        let exists = canon.exists();
+        let (action, old_content, consequences, risk) = if exists {
+            let old = std::fs::read_to_string(&canon).unwrap_or_default();
+            (
+                "edit",
+                old,
+                vec![
+                    "Se creará una copia de seguridad automática verificada con SHA-256 antes de editar.".into(),
+                    "El contenido del archivo será reemplazado por la nueva versión.".into(),
+                ],
+                RiskLevel::Medium,
+            )
+        } else {
+            (
+                "create",
+                String::new(),
+                vec![
+                    "Se creará un nuevo archivo dentro de la carpeta autorizada.".into(),
+                ],
+                RiskLevel::Low,
+            )
+        };
+
+        let diff = TextDiff::from_lines(old_content.as_str(), new_content)
+            .unified_diff()
+            .header("actual", "propuesto")
+            .to_string();
+
+        let canon_str = canon.to_string_lossy().into_owned();
+        let params_json = serde_json::json!({ "content": new_content }).to_string();
+        let summary = if exists {
+            format!("Modificar archivo {}", canon.file_name().unwrap_or_default().to_string_lossy())
+        } else {
+            format!("Crear archivo {}", canon.file_name().unwrap_or_default().to_string_lossy())
+        };
+
+        self.guardian.request_authorization(
+            "files.write",
+            action,
+            &canon_str,
+            &summary,
+            consequences,
+            Some(diff),
+            risk,
+            params_json,
+        )
+    }
+
+    pub fn execute_write_file(
+        &self,
+        auth_id: &str,
+        file_path: &str,
+        new_content: &str,
+    ) -> PomaResult<Option<String>> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
+        let exists = canon.exists();
+        let action = if exists { "edit" } else { "create" };
+        let canon_str = canon.to_string_lossy().into_owned();
+        let params_json = serde_json::json!({ "content": new_content }).to_string();
+
+        let op_hash = self
+            .guardian
+            .consume_authorization(auth_id, "files.write", action, &canon_str, &params_json)?;
+
+        let backup_id = if exists {
+            Some(self.guardian.create_backup(&canon, None)?.id)
+        } else {
+            None
+        };
+
+        if let Some(parent) = canon.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&canon, new_content.as_bytes())?;
+
+        self.guardian.record_execution(
+            "files.write",
+            action,
+            Some(&canon_str),
+            &op_hash,
+            if exists { RiskLevel::Medium } else { RiskLevel::Low },
+            "executed",
+            &format!("Archivo {} correctamente: {canon_str}", if exists { "modificado" } else { "creado" }),
+            backup_id.as_deref(),
+        );
+        Ok(backup_id)
+    }
+
+    pub fn request_delete_file(&self, file_path: &str) -> PomaResult<PendingAuthorization> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
+        if !canon.exists() || !canon.is_file() {
+            return Err(PomaError::NotFound("El archivo no existe o no es un archivo regular".into()));
+        }
+        let canon_str = canon.to_string_lossy().into_owned();
+        let params_json = serde_json::json!({ "delete": true }).to_string();
+
+        self.guardian.request_authorization(
+            "files.delete",
+            "delete",
+            &canon_str,
+            &format!("Eliminar archivo {}", Path::new(&canon_str).file_name().unwrap_or_default().to_string_lossy()),
+            vec![
+                "Operación destructiva: se requiere confirmación reforzada.".into(),
+                "Se guardará una copia de seguridad automática en Poma Guardian antes de eliminar.".into(),
+            ],
+            None,
+            RiskLevel::High,
+            params_json,
+        )
+    }
+
+    pub fn execute_delete_file(&self, auth_id: &str, file_path: &str) -> PomaResult<String> {
+        let authorized = self.db.list_authorized_folders()?;
+        let (canon, _) = resolve_authorized_path(file_path, &authorized, true)?;
+        let canon_str = canon.to_string_lossy().into_owned();
+        let params_json = serde_json::json!({ "delete": true }).to_string();
+
+        let op_hash = self
+            .guardian
+            .consume_authorization(auth_id, "files.delete", "delete", &canon_str, &params_json)?;
+
+        let backup = self.guardian.create_backup(&canon, None)?;
+        std::fs::remove_file(&canon)?;
+
+        self.guardian.record_execution(
+            "files.delete",
+            "delete",
+            Some(&canon_str),
+            &op_hash,
+            RiskLevel::High,
+            "executed",
+            &format!("Archivo eliminado (copia recuperable {}): {canon_str}", backup.id),
+            Some(&backup.id),
+        );
+        Ok(backup.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_authorized_write_edit_and_backup_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("f.sqlite")).unwrap());
+        let guardian = Arc::new(GuardianEngine::new(db.clone(), dir.path()).unwrap());
+        let files = FilesService::new(db, guardian.clone());
+
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        files
+            .authorize_folder(work.to_str().unwrap(), "Test Work", false)
+            .unwrap();
+
+        let target = work.join("hello.txt");
+        let req = files
+            .request_write_file(target.to_str().unwrap(), "v1")
+            .unwrap();
+        guardian
+            .approve_authorization(&req.id, &req.operation_hash)
+            .unwrap();
+        files
+            .execute_write_file(&req.id, target.to_str().unwrap(), "v1")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v1");
+
+        // Edit creates backup
+        let req2 = files
+            .request_write_file(target.to_str().unwrap(), "v2")
+            .unwrap();
+        assert!(req2.diff_preview.as_deref().unwrap_or("").contains("-v1"));
+        guardian
+            .approve_authorization(&req2.id, &req2.operation_hash)
+            .unwrap();
+        let bak_id = files
+            .execute_write_file(&req2.id, target.to_str().unwrap(), "v2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+
+        // Restore recovers v1
+        guardian.restore_backup(&bak_id).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v1");
+
+        // Delete requires approval + saves backup
+        let del = files.request_delete_file(target.to_str().unwrap()).unwrap();
+        assert!(del.requires_enhanced_confirm);
+        guardian.approve_authorization(&del.id, &del.operation_hash).unwrap();
+        let del_bak = files.execute_delete_file(&del.id, target.to_str().unwrap()).unwrap();
+        assert!(!target.exists());
+        guardian.restore_backup(&del_bak).unwrap();
+        assert!(target.exists());
+    }
+}

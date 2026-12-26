@@ -1,0 +1,373 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use sysinfo::{Components, Disks, ProcessesToUpdate, System};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpuMetrics {
+    pub brand: String,
+    pub core_count: usize,
+    pub usage_percent: f32,
+    pub frequency_mhz: Option<u64>,
+    pub temperature_c: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuMetrics {
+    pub name: String,
+    pub usage_percent: Option<f32>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub temperature_c: Option<f32>,
+    pub power_watts: Option<f32>,
+    pub clock_mhz: Option<u64>,
+    pub driver_version: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryMetrics {
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub usage_percent: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskMetrics {
+    pub name: String,
+    pub mount_point: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub usage_percent: f32,
+    pub is_removable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoftwareSummary {
+    pub os_name: String,
+    pub os_version: String,
+    pub kernel_version: String,
+    pub host_name: String,
+    pub uptime_seconds: u64,
+    pub startup_items: Vec<String>,
+    pub installed_apps_count: Option<usize>,
+    pub installed_apps_sample: Vec<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemSnapshot {
+    pub timestamp: String,
+    pub platform: String,
+    pub cpu: CpuMetrics,
+    pub gpus: Vec<GpuMetrics>,
+    pub memory: MemoryMetrics,
+    pub disks: Vec<DiskMetrics>,
+    pub top_processes: Vec<ProcessEntry>,
+    pub process_count: usize,
+    pub software: SoftwareSummary,
+}
+
+pub struct SystemMonitor {
+    sys: Mutex<System>,
+}
+
+impl Default for SystemMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemMonitor {
+    pub fn new() -> Self {
+        // Lightweight initial handle — refreshes happen only on demand!
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        Self { sys: Mutex::new(sys) }
+    }
+
+    pub fn snapshot(&self, include_processes: bool, include_software: bool) -> SystemSnapshot {
+        let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
+
+        let cpus = sys.cpus();
+        let brand = cpus
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "CPU".into());
+        let core_count = cpus.len();
+        let usage_percent = if core_count > 0 {
+            cpus.iter().map(|c| c.cpu_usage()).sum::<f32>() / core_count as f32
+        } else {
+            0.0
+        };
+        let freq_sum: u64 = cpus.iter().map(|c| c.frequency()).sum();
+        let frequency_mhz = if core_count > 0 && freq_sum > 0 {
+            Some(freq_sum / core_count as u64)
+        } else {
+            None
+        };
+
+        let components = Components::new_with_refreshed_list();
+        let temperature_c = components
+            .iter()
+            .find(|c| {
+                let l = c.label().to_lowercase();
+                l.contains("cpu") || l.contains("package") || l.contains("tctl") || l.contains("core")
+            })
+            .map(|c| c.temperature())
+            .filter(|t| *t > 0.0 && *t < 150.0);
+
+        let total_mem = sys.total_memory();
+        let used_mem = sys.used_memory();
+        let available_mem = sys.available_memory();
+        let mem_pct = if total_mem > 0 {
+            (used_mem as f32 / total_mem as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        let disks_handle = Disks::new_with_refreshed_list();
+        let disks: Vec<DiskMetrics> = disks_handle
+            .iter()
+            .filter(|d| d.total_space() > 0)
+            .map(|d| {
+                let total = d.total_space();
+                let avail = d.available_space();
+                let used = total.saturating_sub(avail);
+                DiskMetrics {
+                    name: d.name().to_string_lossy().into_owned(),
+                    mount_point: d.mount_point().to_string_lossy().into_owned(),
+                    file_system: d.file_system().to_string_lossy().into_owned(),
+                    total_bytes: total,
+                    available_bytes: avail,
+                    usage_percent: if total > 0 {
+                        (used as f32 / total as f32) * 100.0
+                    } else {
+                        0.0
+                    },
+                    is_removable: d.is_removable(),
+                }
+            })
+            .collect();
+
+        let (top_processes, process_count) = if include_processes {
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            let mut procs: Vec<ProcessEntry> = sys
+                .processes()
+                .iter()
+                .map(|(pid, p)| ProcessEntry {
+                    pid: pid.as_u32(),
+                    name: p.name().to_string_lossy().into_owned(),
+                    cpu_percent: p.cpu_usage(),
+                    memory_bytes: p.memory(),
+                })
+                .collect();
+            let count = procs.len();
+            procs.sort_by(|a, b| {
+                b.memory_bytes
+                    .cmp(&a.memory_bytes)
+                    .then_with(|| b.cpu_percent.partial_cmp(&a.cpu_percent).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            procs.truncate(20);
+            (procs, count)
+        } else {
+            (Vec::new(), sys.processes().len())
+        };
+
+        let gpus = query_nvidia_gpus();
+
+        let software = if include_software {
+            collect_software_summary()
+        } else {
+            SoftwareSummary {
+                os_name: System::name().unwrap_or_else(|| std::env::consts::OS.into()),
+                os_version: System::os_version().unwrap_or_else(|| "Desconocida".into()),
+                kernel_version: System::kernel_version().unwrap_or_else(|| "N/D".into()),
+                host_name: System::host_name().unwrap_or_else(|| "Local".into()),
+                uptime_seconds: System::uptime(),
+                startup_items: Vec::new(),
+                installed_apps_count: None,
+                installed_apps_sample: Vec::new(),
+                note: "Carga detallada omitida en muestreo rápido.".into(),
+            }
+        };
+
+        SystemSnapshot {
+            timestamp: Utc::now().to_rfc3339(),
+            platform: std::env::consts::OS.into(),
+            cpu: CpuMetrics {
+                brand,
+                core_count,
+                usage_percent,
+                frequency_mhz,
+                temperature_c,
+            },
+            gpus,
+            memory: MemoryMetrics {
+                used_bytes: used_mem,
+                available_bytes: available_mem,
+                total_bytes: total_mem,
+                swap_used_bytes: sys.used_swap(),
+                swap_total_bytes: sys.total_swap(),
+                usage_percent: mem_pct,
+            },
+            disks,
+            top_processes,
+            process_count,
+            software,
+        }
+    }
+}
+
+/// Real GPU telemetry via official `nvidia-smi` CLI if present; returns empty vec otherwise
+/// so we never fabricate GPU metrics.
+fn query_nvidia_gpus() -> Vec<GpuMetrics> {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr,driver_version",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let parse_f32 = |s: &str| s.trim().parse::<f32>().ok();
+    let parse_u64 = |s: &str| s.trim().parse::<u64>().ok();
+
+    text.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() < 8 {
+                return None;
+            }
+            Some(GpuMetrics {
+                name: cols[0].trim().to_string(),
+                usage_percent: parse_f32(cols[1]),
+                vram_used_bytes: parse_u64(cols[2]).map(|mb| mb * 1024 * 1024),
+                vram_total_bytes: parse_u64(cols[3]).map(|mb| mb * 1024 * 1024),
+                temperature_c: parse_f32(cols[4]),
+                power_watts: parse_f32(cols[5]),
+                clock_mhz: parse_u64(cols[6]),
+                driver_version: Some(cols[7].trim().to_string()).filter(|s| !s.is_empty()),
+                source: "nvidia-smi".into(),
+            })
+        })
+        .collect()
+}
+
+fn collect_software_summary() -> SoftwareSummary {
+    let mut startup_items = Vec::new();
+    let mut installed_apps_sample = Vec::new();
+    let note: String;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let run_ps = |script: &str| -> Vec<String> {
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            cmd.creation_flags(0x08000000);
+            match cmd.output() {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .take(40)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        startup_items = run_ps(
+            "Get-CimInstance Win32_StartupCommand | Select-Object -ExpandProperty Name",
+        );
+        installed_apps_sample = run_ps(
+            "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Where-Object { $_.DisplayName } | Select-Object -ExpandProperty DisplayName | Sort-Object -Unique",
+        );
+        note = "Datos recopilados en modo solo lectura mediante Win32_StartupCommand y Registro de desinstalación.".into();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let autostart = std::path::Path::new(&home).join(".config/autostart");
+            if let Ok(rd) = std::fs::read_dir(autostart) {
+                for e in rd.flatten().take(30) {
+                    startup_items.push(e.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir("/usr/share/applications") {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.ends_with(".desktop") {
+                    installed_apps_sample.push(n.trim_end_matches(".desktop").to_string());
+                }
+            }
+            installed_apps_sample.sort();
+            installed_apps_sample.truncate(40);
+        }
+        note = "Entorno Linux detectado: entradas de inicio (~/.config/autostart) y aplicaciones .desktop.".into();
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        note = "Enumeración de software no disponible en esta plataforma.".into();
+    }
+
+    let count = if installed_apps_sample.is_empty() {
+        None
+    } else {
+        Some(installed_apps_sample.len())
+    };
+
+    SoftwareSummary {
+        os_name: System::name().unwrap_or_else(|| std::env::consts::OS.into()),
+        os_version: System::os_version().unwrap_or_else(|| "Desconocida".into()),
+        kernel_version: System::kernel_version().unwrap_or_else(|| "N/D".into()),
+        host_name: System::host_name().unwrap_or_else(|| "Local".into()),
+        uptime_seconds: System::uptime(),
+        startup_items,
+        installed_apps_count: count,
+        installed_apps_sample,
+        note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_system_snapshot_returns_real_metrics() {
+        let mon = SystemMonitor::new();
+        let snap = mon.snapshot(true, true);
+        assert!(snap.memory.total_bytes > 0);
+        assert!(snap.cpu.core_count > 0);
+        assert!(snap.cpu.usage_percent >= 0.0);
+        assert!(snap.process_count > 0);
+    }
+}
