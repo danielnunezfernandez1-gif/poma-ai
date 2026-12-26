@@ -18,6 +18,7 @@ pub struct GpuMetrics {
     pub usage_percent: Option<f32>,
     pub vram_used_bytes: Option<u64>,
     pub vram_total_bytes: Option<u64>,
+    pub vram_usage_percent: Option<f32>,
     pub temperature_c: Option<f32>,
     pub power_watts: Option<f32>,
     pub clock_mhz: Option<u64>,
@@ -33,6 +34,67 @@ pub struct MemoryMetrics {
     pub swap_used_bytes: u64,
     pub swap_total_bytes: u64,
     pub usage_percent: f32,
+    pub temperature_c: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertThresholds {
+    pub cpu_usage_pct: f32,
+    pub cpu_temp_c: f32,
+    pub ram_usage_pct: f32,
+    pub gpu_usage_pct: f32,
+    pub gpu_vram_pct: f32,
+    pub gpu_temp_c: f32,
+}
+
+impl Default for AlertThresholds {
+    fn default() -> Self {
+        Self {
+            cpu_usage_pct: 90.0,
+            cpu_temp_c: 85.0,
+            ram_usage_pct: 90.0,
+            gpu_usage_pct: 95.0,
+            gpu_vram_pct: 90.0,
+            gpu_temp_c: 85.0,
+        }
+    }
+}
+
+impl AlertThresholds {
+    pub fn from_settings(settings: &std::collections::HashMap<String, String>) -> Self {
+        let mut t = Self::default();
+        if let Some(v) = settings.get("alert_cpu_usage_pct").and_then(|s| s.parse().ok()) {
+            t.cpu_usage_pct = v;
+        }
+        if let Some(v) = settings.get("alert_cpu_temp_c").and_then(|s| s.parse().ok()) {
+            t.cpu_temp_c = v;
+        }
+        if let Some(v) = settings.get("alert_ram_usage_pct").and_then(|s| s.parse().ok()) {
+            t.ram_usage_pct = v;
+        }
+        if let Some(v) = settings.get("alert_gpu_usage_pct").and_then(|s| s.parse().ok()) {
+            t.gpu_usage_pct = v;
+        }
+        if let Some(v) = settings.get("alert_gpu_vram_pct").and_then(|s| s.parse().ok()) {
+            t.gpu_vram_pct = v;
+        }
+        if let Some(v) = settings.get("alert_gpu_temp_c").and_then(|s| s.parse().ok()) {
+            t.gpu_temp_c = v;
+        }
+        t
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemAlert {
+    pub component: String, // "cpu" | "ram" | "gpu"
+    pub metric: String,    // "usage" | "temperature" | "vram"
+    pub value: f32,
+    pub threshold: f32,
+    pub severity: String,  // "warning" | "critical"
+    pub title: String,
+    pub message: String,
+    pub timestamp: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,15 +185,7 @@ impl SystemMonitor {
             None
         };
 
-        let components = Components::new_with_refreshed_list();
-        let temperature_c = components
-            .iter()
-            .find(|c| {
-                let l = c.label().to_lowercase();
-                l.contains("cpu") || l.contains("package") || l.contains("tctl") || l.contains("core")
-            })
-            .map(|c| c.temperature())
-            .filter(|t| *t > 0.0 && *t < 150.0);
+        let (cpu_temp_c, ram_temp_c) = query_cpu_and_ram_temperatures();
 
         let total_mem = sys.total_memory();
         let used_mem = sys.used_memory();
@@ -216,7 +270,7 @@ impl SystemMonitor {
                 core_count,
                 usage_percent,
                 frequency_mhz,
-                temperature_c,
+                temperature_c: cpu_temp_c,
             },
             gpus,
             memory: MemoryMetrics {
@@ -226,6 +280,7 @@ impl SystemMonitor {
                 swap_used_bytes: sys.used_swap(),
                 swap_total_bytes: sys.total_swap(),
                 usage_percent: mem_pct,
+                temperature_c: ram_temp_c,
             },
             disks,
             top_processes,
@@ -233,6 +288,195 @@ impl SystemMonitor {
             software,
         }
     }
+}
+
+pub fn evaluate_alerts(snap: &SystemSnapshot, thresholds: &AlertThresholds) -> Vec<SystemAlert> {
+    let mut alerts = Vec::new();
+    let ts = snap.timestamp.clone();
+
+    if snap.cpu.usage_percent >= thresholds.cpu_usage_pct {
+        alerts.push(SystemAlert {
+            component: "cpu".into(),
+            metric: "usage".into(),
+            value: snap.cpu.usage_percent,
+            threshold: thresholds.cpu_usage_pct,
+            severity: if snap.cpu.usage_percent >= 95.0 { "critical" } else { "warning" }.into(),
+            title: "Uso elevado de CPU".into(),
+            message: format!(
+                "El procesador está al {:.1}% (umbral {:.0}%).",
+                snap.cpu.usage_percent, thresholds.cpu_usage_pct
+            ),
+            timestamp: ts.clone(),
+        });
+    }
+
+    if let Some(temp) = snap.cpu.temperature_c {
+        if temp >= thresholds.cpu_temp_c {
+            alerts.push(SystemAlert {
+                component: "cpu".into(),
+                metric: "temperature".into(),
+                value: temp,
+                threshold: thresholds.cpu_temp_c,
+                severity: if temp >= thresholds.cpu_temp_c + 7.0 { "critical" } else { "warning" }.into(),
+                title: "Temperatura elevada de CPU".into(),
+                message: format!(
+                    "La CPU alcanza {:.1} °C (umbral {:.0} °C).",
+                    temp, thresholds.cpu_temp_c
+                ),
+                timestamp: ts.clone(),
+            });
+        }
+    }
+
+    if snap.memory.usage_percent >= thresholds.ram_usage_pct {
+        alerts.push(SystemAlert {
+            component: "ram".into(),
+            metric: "usage".into(),
+            value: snap.memory.usage_percent,
+            threshold: thresholds.ram_usage_pct,
+            severity: if snap.memory.usage_percent >= 95.0 { "critical" } else { "warning" }.into(),
+            title: "Memoria RAM casi llena".into(),
+            message: format!(
+                "La memoria RAM está al {:.1}% (umbral {:.0}%).",
+                snap.memory.usage_percent, thresholds.ram_usage_pct
+            ),
+            timestamp: ts.clone(),
+        });
+    }
+
+    for gpu in &snap.gpus {
+        if let Some(u) = gpu.usage_percent {
+            if u >= thresholds.gpu_usage_pct {
+                alerts.push(SystemAlert {
+                    component: "gpu".into(),
+                    metric: "usage".into(),
+                    value: u,
+                    threshold: thresholds.gpu_usage_pct,
+                    severity: "warning".into(),
+                    title: format!("Uso alto de GPU ({})", gpu.name),
+                    message: format!("GPU al {:.1}% (umbral {:.0}%).", u, thresholds.gpu_usage_pct),
+                    timestamp: ts.clone(),
+                });
+            }
+        }
+        if let Some(vram_pct) = gpu.vram_usage_percent {
+            if vram_pct >= thresholds.gpu_vram_pct {
+                alerts.push(SystemAlert {
+                    component: "gpu".into(),
+                    metric: "vram".into(),
+                    value: vram_pct,
+                    threshold: thresholds.gpu_vram_pct,
+                    severity: if vram_pct >= 95.0 { "critical" } else { "warning" }.into(),
+                    title: format!("VRAM casi llena ({})", gpu.name),
+                    message: format!("VRAM al {:.1}% (umbral {:.0}%).", vram_pct, thresholds.gpu_vram_pct),
+                    timestamp: ts.clone(),
+                });
+            }
+        }
+        if let Some(t) = gpu.temperature_c {
+            if t >= thresholds.gpu_temp_c {
+                alerts.push(SystemAlert {
+                    component: "gpu".into(),
+                    metric: "temperature".into(),
+                    value: t,
+                    threshold: thresholds.gpu_temp_c,
+                    severity: if t >= thresholds.gpu_temp_c + 5.0 { "critical" } else { "warning" }.into(),
+                    title: format!("Temperatura alta de GPU ({})", gpu.name),
+                    message: format!("La GPU alcanza {:.1} °C (umbral {:.0} °C).", t, thresholds.gpu_temp_c),
+                    timestamp: ts.clone(),
+                });
+            }
+        }
+    }
+
+    alerts
+}
+
+fn query_cpu_and_ram_temperatures() -> (Option<f32>, Option<f32>) {
+    let components = Components::new_with_refreshed_list();
+    let mut cpu_temp = components
+        .iter()
+        .find(|c| {
+            let l = c.label().to_lowercase();
+            l.contains("cpu")
+                || l.contains("package")
+                || l.contains("tctl")
+                || l.contains("tdie")
+                || l.contains("core")
+                || l.contains("k10temp")
+                || l.contains("coretemp")
+        })
+        .map(|c| c.temperature())
+        .filter(|t| *t > 1.0 && *t < 150.0);
+
+    let ram_temp = components
+        .iter()
+        .find(|c| {
+            let l = c.label().to_lowercase();
+            l.contains("ram") || l.contains("dimm") || l.contains("ddr") || l.contains("spd") || l.contains("memory")
+        })
+        .map(|c| c.temperature())
+        .filter(|t| *t > 1.0 && *t < 130.0);
+
+    #[cfg(target_os = "windows")]
+    if cpu_temp.is_none() {
+        cpu_temp = query_windows_thermal_zone_c();
+    }
+
+    #[cfg(target_os = "linux")]
+    if cpu_temp.is_none() {
+        cpu_temp = query_linux_thermal_zone_c();
+    }
+
+    (cpu_temp, ram_temp)
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_thermal_zone_c() -> Option<f32> {
+    use std::os::windows::process::CommandExt;
+    // Win32_PerfFormattedData_Counters_ThermalZoneInformation works without admin rights (returns Kelvin).
+    // Falls back to MSAcpi_ThermalZoneTemperature (decikelvins) when accessible.
+    let ps = r#"
+      $t = (Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Where-Object { $_.Temperature -gt 200 } | Select-Object -First 1).Temperature;
+      if ($t) { [math]::Round($t - 273.15, 1) } else {
+        $a = (Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentTemperature;
+        if ($a) { [math]::Round(($a / 10.0) - 273.15, 1) }
+      }
+    "#;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .creation_flags(0x08000000);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().replace(',', ".").parse::<f32>().ok()?;
+    if val > 1.0 && val < 140.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_thermal_zone_c() -> Option<f32> {
+    let entries = std::fs::read_dir("/sys/class/thermal").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name()?.to_string_lossy();
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(path.join("temp")) {
+            if let Ok(milli) = raw.trim().parse::<f32>() {
+                let c = if milli > 200.0 { milli / 1000.0 } else { milli };
+                if c > 1.0 && c < 140.0 {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Real GPU telemetry via official `nvidia-smi` CLI if present; returns empty vec otherwise
@@ -264,11 +508,18 @@ fn query_nvidia_gpus() -> Vec<GpuMetrics> {
             if cols.len() < 8 {
                 return None;
             }
+            let used = parse_u64(cols[2]).map(|mb| mb * 1024 * 1024);
+            let total = parse_u64(cols[3]).map(|mb| mb * 1024 * 1024);
+            let vram_usage_percent = match (used, total) {
+                (Some(u), Some(t)) if t > 0 => Some((u as f32 / t as f32) * 100.0),
+                _ => None,
+            };
             Some(GpuMetrics {
                 name: cols[0].trim().to_string(),
                 usage_percent: parse_f32(cols[1]),
-                vram_used_bytes: parse_u64(cols[2]).map(|mb| mb * 1024 * 1024),
-                vram_total_bytes: parse_u64(cols[3]).map(|mb| mb * 1024 * 1024),
+                vram_used_bytes: used,
+                vram_total_bytes: total,
+                vram_usage_percent,
                 temperature_c: parse_f32(cols[4]),
                 power_watts: parse_f32(cols[5]),
                 clock_mhz: parse_u64(cols[6]),

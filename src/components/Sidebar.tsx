@@ -1,7 +1,6 @@
 import {
   Activity,
   ArrowUpCircle,
-  FolderLock,
   History,
   Home,
   MessageSquare,
@@ -22,7 +21,7 @@ interface NavItem {
 const PRIMARY_ITEMS: NavItem[] = [
   { id: "home", label: "Inicio", icon: Home },
   { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "files", label: "Archivos", icon: FolderLock },
+  { id: "files", label: "Poma Guardian", icon: ShieldCheck },
   { id: "system", label: "Sistema", icon: Activity },
   { id: "optimizer", label: "Optimización", icon: Sparkles },
   { id: "automations", label: "Automatizaciones", icon: Workflow },
@@ -30,7 +29,18 @@ const PRIMARY_ITEMS: NavItem[] = [
 ];
 
 export function Sidebar() {
-  const { activeSection, setActiveSection, ollamaStatus } = useApp();
+  const {
+    activeSection,
+    setActiveSection,
+    ollamaStatus,
+    overview,
+    systemAlerts,
+    pendingFolderRequests,
+    activeGenerations,
+  } = useApp();
+
+  const hasAlerts = systemAlerts.length > 0;
+  const activeGenCount = Object.keys(activeGenerations).length;
 
   return (
     <aside className="flex h-full w-[228px] shrink-0 flex-col border-r border-emerald-500/10 bg-obsidian-900 select-none">
@@ -46,7 +56,7 @@ export function Sidebar() {
             Poma AI
           </div>
           <div className="text-2xs text-mist-400 tracking-wide uppercase">
-            v0.1.0 · Control Local
+            v{overview?.version ?? "0.2.0"} · Control Local
           </div>
         </div>
       </div>
@@ -55,6 +65,10 @@ export function Sidebar() {
       <nav aria-label="Navegación principal" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5">
         {PRIMARY_ITEMS.map(({ id, label, icon: Icon }) => {
           const active = activeSection === id;
+          const isSystemAlert = id === "system" && hasAlerts;
+          const isGuardianPending = id === "files" && pendingFolderRequests.length > 0;
+          const isChatWorking = id === "chat" && activeGenCount > 0;
+
           return (
             <button
               key={id}
@@ -64,16 +78,49 @@ export function Sidebar() {
               className={`group flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
                 active
                   ? "bg-forest-800/80 text-emerald-300"
-                  : "text-mist-300 hover:bg-obsidian-800 hover:text-mist-100"
+                  : isSystemAlert
+                    ? "bg-red-950/40 text-red-200 hover:bg-red-950/60"
+                    : "text-mist-300 hover:bg-obsidian-800 hover:text-mist-100"
               }`}
             >
               <Icon
                 className={`h-4 w-4 shrink-0 transition-colors ${
-                  active ? "text-emerald-400" : "text-mist-400 group-hover:text-mist-200"
+                  isSystemAlert
+                    ? "text-red-400 animate-pulse"
+                    : active
+                      ? "text-emerald-400"
+                      : "text-mist-400 group-hover:text-mist-200"
                 }`}
               />
               <span className="truncate">{label}</span>
-              {active && (
+
+              {isSystemAlert && (
+                <span
+                  className="ml-auto relative flex h-2.5 w-2.5 shrink-0"
+                  title={`${systemAlerts.length} alerta(s) activa(s) de hardware`}
+                >
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-80" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-red-500" />
+                </span>
+              )}
+
+              {!isSystemAlert && isGuardianPending && (
+                <span className="ml-auto rounded-full bg-amber-500/20 px-1.5 py-0.5 text-2xs font-semibold text-amber-300 border border-amber-500/40">
+                  {pendingFolderRequests.length}
+                </span>
+              )}
+
+              {!isSystemAlert && !isGuardianPending && isChatWorking && (
+                <span
+                  className="ml-auto relative flex h-2 w-2 shrink-0"
+                  title="IA trabajando en segundo plano"
+                >
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+                </span>
+              )}
+
+              {!isSystemAlert && !isGuardianPending && !isChatWorking && active && (
                 <span className="ml-auto h-1.5 w-1.5 rounded-full bg-emerald-400" />
               )}
             </button>

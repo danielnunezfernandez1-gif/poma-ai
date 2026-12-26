@@ -132,6 +132,80 @@ impl OllamaProvider {
         }
     }
 
+    pub async fn start_local_service(base_url: &str) -> PomaResult<String> {
+        let cleaned = normalize_url(base_url)?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()?;
+
+        // Check if already running
+        if let Ok(r) = client.get(format!("{cleaned}/api/version")).send().await {
+            if r.status().is_success() {
+                return Ok("Ollama ya estaba en ejecución y respondiendo.".to_string());
+            }
+        }
+
+        // Resolve executable path (PATH + common Windows install dir)
+        #[allow(unused_mut)]
+        let mut candidates: Vec<String> = vec!["ollama".to_string()];
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                let win_path = format!("{local_app}\\Programs\\Ollama\\ollama.exe");
+                if std::path::Path::new(&win_path).exists() {
+                    candidates.insert(0, win_path);
+                }
+            }
+        }
+
+        let mut spawned = false;
+        let mut last_err = String::new();
+        for bin in &candidates {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.arg("serve")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                // CREATE_NO_WINDOW | DETACHED_PROCESS
+                cmd.creation_flags(0x08000000 | 0x00000008);
+            }
+            match cmd.spawn() {
+                Ok(_child) => {
+                    spawned = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+
+        if !spawned {
+            return Err(PomaError::Provider {
+                provider: "ollama".into(),
+                message: format!(
+                    "No se pudo iniciar Ollama ({last_err}). Comprueba que Ollama está instalado en el equipo."
+                ),
+            });
+        }
+
+        // Wait up to 6 seconds for Ollama API to accept connections
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(r) = client.get(format!("{cleaned}/api/version")).send().await {
+                if r.status().is_success() {
+                    return Ok("Ollama iniciado correctamente.".to_string());
+                }
+            }
+        }
+
+        Ok("Se lanzó el proceso de Ollama; puede tardar unos segundos adicionales en responder.".to_string())
+    }
+
     async fn fetch_capabilities(&self, model_name: &str) -> ModelCapabilities {
         let url = format!("{}/api/show", self.base_url);
         let resp = self

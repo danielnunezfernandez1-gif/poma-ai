@@ -1,8 +1,11 @@
-use crate::db::{ConversationRecord, Database, MessageRecord};
+use crate::db::{ChatProject, ConversationRecord, Database, FolderAccessRequestRecord, MessageRecord};
 use crate::error::{PomaError, PomaResult};
+use crate::guardian::path_guard::resolve_authorized_path;
+use crate::guardian::policy::compute_operation_hash;
 use crate::providers::registry::ProviderRegistry;
 use crate::providers::{tokio_util_compat::CancelFlag, ChatMessagePayload, ChatRequest, ChatStreamChunk};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
@@ -21,6 +24,24 @@ impl ChatService {
         }
     }
 
+    // --- Projects ---
+    pub fn list_projects(&self) -> PomaResult<Vec<ChatProject>> {
+        self.db.list_projects()
+    }
+
+    pub fn create_project(&self, name: String, description: Option<String>) -> PomaResult<ChatProject> {
+        self.db.create_project(&name, description.as_deref().unwrap_or(""))
+    }
+
+    pub fn rename_project(&self, id: &str, name: &str) -> PomaResult<()> {
+        self.db.rename_project(id, name)
+    }
+
+    pub fn delete_project(&self, id: &str) -> PomaResult<()> {
+        self.db.delete_project(id)
+    }
+
+    // --- Conversations ---
     pub fn list_conversations(&self) -> PomaResult<Vec<ConversationRecord>> {
         self.db.list_conversations()
     }
@@ -30,20 +51,36 @@ impl ChatService {
         title: Option<String>,
         provider_id: String,
         model_id: String,
+        project_id: Option<String>,
     ) -> PomaResult<ConversationRecord> {
         let system_prompt = "Eres Poma AI, un asistente inteligente de escritorio para Windows enfocado en precisión, eficiencia y seguridad. Responde en español de forma clara y concisa salvo que el usuario pida otro idioma. Nunca afirmes haber modificado archivos o ejecutado comandos sin confirmación explícita a través de Poma Guardian.";
-        self.db.create_conversation(
+        self.db.create_conversation_in_project(
             title.as_deref().unwrap_or("Nueva conversación"),
             &provider_id,
             &model_id,
             system_prompt,
+            project_id.as_deref(),
         )
+    }
+
+    pub fn rename_conversation(&self, conversation_id: &str, title: &str) -> PomaResult<()> {
+        self.db.update_conversation_title(conversation_id, title)
+    }
+
+    pub fn move_conversation_to_project(
+        &self,
+        conversation_id: &str,
+        project_id: Option<String>,
+    ) -> PomaResult<()> {
+        self.db
+            .set_conversation_project(conversation_id, project_id.as_deref())
     }
 
     pub fn get_messages(&self, conversation_id: &str) -> PomaResult<Vec<MessageRecord>> {
         self.db.get_messages(conversation_id)
     }
 
+    /// Updates ONLY this conversation's model so every chat keeps its own independent model.
     pub fn switch_model(
         &self,
         conversation_id: &str,
@@ -52,8 +89,6 @@ impl ChatService {
     ) -> PomaResult<()> {
         self.db
             .update_conversation_model(conversation_id, provider_id, model_id)?;
-        self.db.set_setting("last_selected_provider", provider_id)?;
-        self.db.set_setting("last_selected_model", model_id)?;
         Ok(())
     }
 
@@ -73,6 +108,80 @@ impl ChatService {
         Ok(())
     }
 
+    fn build_guardian_filesystem_context(&self, user_text: &str) -> String {
+        let folders = self.db.list_authorized_folders().unwrap_or_default();
+        let mut ctx = String::from(
+            "\n\n[CONTEXTO DE POMA GUARDIAN — ACCESO A CARPETAS]\n\
+             Solo tienes acceso real a las carpetas autorizadas listadas abajo.\n\
+             Si el usuario pide analizar, leer o trabajar con carpetas que NO están en la lista de autorizadas, NO inventes su contenido. \
+             Solicita autorización incluyendo exactamente este bloque al final de tu respuesta:\n\
+             [POMA_REQUEST_FOLDERS]\n\
+             motivo: <explicación breve de para qué necesitas acceder>\n\
+             rutas: <ruta_absoluta_1> | <ruta_absoluta_2>\n\
+             [/POMA_REQUEST_FOLDERS]\n\
+             El usuario revisará tu solicitud en la pestaña Poma Guardian y podrá autorizar todas, solo algunas o ninguna.\n",
+        );
+
+        if folders.is_empty() {
+            ctx.push_str("\nCarpetas autorizadas actualmente: NINGUNA.\n");
+            return ctx;
+        }
+
+        ctx.push_str("\nCarpetas autorizadas actualmente (con listado real):\n");
+        for folder in &folders {
+            let mode = if folder.read_only { "solo lectura" } else { "lectura y escritura con confirmación" };
+            ctx.push_str(&format!("- {} ({}) [{}]\n", folder.path, folder.label, mode));
+            let path = Path::new(&folder.path);
+            if let Ok(entries) = std::fs::read_dir(path) {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .take(25)
+                    .map(|e| {
+                        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        if is_dir { format!("{n}/") } else { n }
+                    })
+                    .collect();
+                names.sort();
+                if !names.is_empty() {
+                    ctx.push_str(&format!("  Contenido: {}\n", names.join(", ")));
+                }
+            }
+        }
+
+        // If the user explicitly mentioned a file inside an authorized folder, safely read up to 2 files (max 16 KB each)
+        let mut read_count = 0usize;
+        for token in user_text.split_whitespace() {
+            if read_count >= 2 {
+                break;
+            }
+            let cleaned = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | '('));
+            if cleaned.len() < 4 || (!cleaned.contains('/') && !cleaned.contains('\\')) {
+                continue;
+            }
+            let p = Path::new(cleaned);
+            if p.is_file() {
+                if let Ok((canonical, _folder)) = resolve_authorized_path(cleaned, &folders, false) {
+                    if let Ok(bytes) = std::fs::read(&canonical) {
+                        if bytes.len() <= 16 * 1024 {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                let preview: String = text.chars().take(6000).collect();
+                                ctx.push_str(&format!(
+                                    "\n[ARCHIVO AUTORIZADO LEÍDO: {}]\n```\n{}\n```\n",
+                                    canonical.display(),
+                                    preview
+                                ));
+                                read_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ctx
+    }
+
     pub async fn send_message(
         &self,
         app: AppHandle,
@@ -84,9 +193,7 @@ impl ChatService {
     ) -> PomaResult<MessageRecord> {
         let conv = self
             .db
-            .list_conversations()?
-            .into_iter()
-            .find(|c| c.id == conversation_id)
+            .get_conversation(&conversation_id)?
             .ok_or_else(|| PomaError::NotFound("Conversación no encontrada".into()))?;
 
         if model_id.trim().is_empty() {
@@ -95,13 +202,19 @@ impl ChatService {
             ));
         }
 
-        // Update active model cleanly without losing conversation history
         if conv.model_id != model_id || conv.provider_id != provider_id {
             self.switch_model(&conversation_id, &provider_id, &model_id)?;
         }
 
-        if regenerate {
+        let latest_user_text = if regenerate {
             self.db.delete_last_assistant_message(&conversation_id)?;
+            self.db
+                .get_messages(&conversation_id)?
+                .into_iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.content)
+                .unwrap_or_default()
         } else {
             let trimmed = content.trim();
             if trimmed.is_empty() {
@@ -119,16 +232,18 @@ impl ChatService {
                 };
                 let _ = self.db.update_conversation_title(&conversation_id, &title);
             }
-        }
+            trimmed.to_string()
+        };
 
         let history = self.db.get_messages(&conversation_id)?;
+        let guardian_ctx = self.build_guardian_filesystem_context(&latest_user_text);
+        let full_system = format!("{}{}", conv.system_prompt, guardian_ctx);
+
         let mut payload = Vec::with_capacity(history.len() + 1);
-        if !conv.system_prompt.is_empty() {
-            payload.push(ChatMessagePayload {
-                role: "system".into(),
-                content: conv.system_prompt,
-            });
-        }
+        payload.push(ChatMessagePayload {
+            role: "system".into(),
+            content: full_system,
+        });
         for msg in history {
             if msg.kind == "error" {
                 continue;
@@ -179,19 +294,50 @@ impl ChatService {
             )
             .await;
 
-        // Clean up active stream handle
         if let Ok(mut map) = self.active_streams.lock() {
             map.remove(&conversation_id);
         }
 
         match result {
             Ok((text, eval_count, duration_ms)) => {
-                let kind = classify_message_kind(&text);
+                // Check if the model requested access to unauthorized folders
+                let (clean_text, folder_req) = parse_folder_request_block(&text);
+                let mut final_text = clean_text;
+                let mut kind = classify_message_kind(&final_text);
+
+                if let Some((reason, paths)) = folder_req {
+                    let authorized: Vec<String> = self
+                        .db
+                        .list_authorized_folders()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|f| f.path.to_lowercase())
+                        .collect();
+                    let missing: Vec<String> = paths
+                        .into_iter()
+                        .filter(|p| !authorized.iter().any(|a| a == &p.to_lowercase()))
+                        .collect();
+
+                    if !missing.is_empty() {
+                        if let Ok(req_rec) = self
+                            .db
+                            .create_folder_access_request(&conversation_id, &reason, &missing)
+                        {
+                            let _ = app.emit("poma://folder-access-request", &req_rec);
+                            kind = "action_proposal";
+                            final_text.push_str(&format!(
+                                "\n\n> **Solicitud enviada a Poma Guardian:** el modelo ha pedido acceso a {} carpeta(s). Ve a la pestaña **Poma Guardian** para autorizar todas, algunas o ninguna.",
+                                missing.len()
+                            ));
+                        }
+                    }
+                }
+
                 let saved = self.db.add_message(
                     &conversation_id,
                     "assistant",
                     kind,
-                    &text,
+                    &final_text,
                     Some(&model_id),
                     eval_count,
                     duration_ms,
@@ -205,34 +351,194 @@ impl ChatService {
                 );
                 Err(PomaError::Cancelled)
             }
-            Err(e) => {
-                let err_msg = e.to_string();
+            Err(err) => {
+                let msg = format!("Error al generar respuesta: {err}");
                 let _ = self.db.add_message(
                     &conversation_id,
                     "assistant",
                     "error",
-                    &err_msg,
+                    &msg,
                     Some(&model_id),
                     None,
                     None,
                 );
                 let _ = app.emit(
                     "poma://chat-error",
-                    serde_json::json!({ "conversation_id": conversation_id, "error": err_msg }),
+                    serde_json::json!({ "conversation_id": conversation_id, "error": msg }),
                 );
-                Err(e)
+                Err(err)
             }
         }
+    }
+
+    pub async fn resolve_folder_access_request(
+        &self,
+        app: AppHandle,
+        request_id: String,
+        approved_paths: Vec<String>,
+        read_only: bool,
+    ) -> PomaResult<FolderAccessRequestRecord> {
+        let req = self
+            .db
+            .get_folder_access_request(&request_id)?
+            .ok_or_else(|| PomaError::NotFound("Solicitud de carpetas no encontrada".into()))?;
+
+        let mut actually_approved = Vec::new();
+        let mut denied = Vec::new();
+
+        for path in &req.requested_paths {
+            if approved_paths.iter().any(|p| p == path) {
+                let p = Path::new(path);
+                let norm = std::fs::canonicalize(p)
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                let label = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Carpeta autorizada".into());
+                let _ = self.db.add_authorized_folder(&norm, &label, read_only);
+                actually_approved.push(norm);
+            } else {
+                denied.push(path.clone());
+            }
+        }
+
+        let resolved = self
+            .db
+            .resolve_folder_access_request(&request_id, &actually_approved, &denied)?;
+
+        let summary = format!(
+            "Solicitud de carpetas resuelta: {} aprobada(s), {} denegada(s).",
+            actually_approved.len(),
+            denied.len()
+        );
+        let op_hash = compute_operation_hash("files.read", "folder_access_decision", &request_id, &summary);
+        let _ = self.db.insert_audit(
+            "user",
+            "files.read",
+            "folder_access_decision",
+            None,
+            &op_hash,
+            "medium",
+            if actually_approved.is_empty() { "denied" } else { "approved" },
+            &summary,
+            None,
+            None,
+        );
+
+        let _ = app.emit("poma://folder-access-resolved", &resolved);
+
+        // Automatically inform the model in the originating conversation so it can continue
+        // with the granted folders, or explain why it needs the denied ones and ask again.
+        if let Ok(Some(conv)) = self.db.get_conversation(&req.conversation_id) {
+            let followup = format!(
+                "[DECISIÓN DE POMA GUARDIAN]\n\
+                 Carpetas autorizadas: {}\n\
+                 Carpetas denegadas: {}\n\n\
+                 Continúa con la tarea usando exclusivamente las carpetas autorizadas. \
+                 Si no es posible completarla sin alguna carpeta denegada, explica claramente por qué la necesitas y vuelve a solicitarla con [POMA_REQUEST_FOLDERS].",
+                if actually_approved.is_empty() {
+                    "ninguna".to_string()
+                } else {
+                    actually_approved.join(", ")
+                },
+                if denied.is_empty() {
+                    "ninguna".to_string()
+                } else {
+                    denied.join(", ")
+                }
+            );
+            let _ = self
+                .send_message(
+                    app,
+                    conv.id,
+                    followup,
+                    conv.provider_id,
+                    conv.model_id,
+                    false,
+                )
+                .await;
+        }
+
+        Ok(resolved)
+    }
+}
+
+pub fn parse_folder_request_block(text: &str) -> (String, Option<(String, Vec<String>)>) {
+    let start_tag = "[POMA_REQUEST_FOLDERS]";
+    let end_tag = "[/POMA_REQUEST_FOLDERS]";
+    let Some(start) = text.find(start_tag) else {
+        return (text.to_string(), None);
+    };
+    let rest = &text[start + start_tag.len()..];
+    let Some(end_rel) = rest.find(end_tag) else {
+        return (text.to_string(), None);
+    };
+    let block = &rest[..end_rel];
+    let mut reason = "El modelo solicitó acceso para completar tu petición.".to_string();
+    let mut paths: Vec<String> = Vec::new();
+
+    for line in block.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("motivo:") {
+            let r = trimmed[7..].trim();
+            if !r.is_empty() {
+                reason = r.to_string();
+            }
+        } else if lower.starts_with("rutas:") {
+            let raw = trimmed[6..].trim();
+            for p in raw.split('|') {
+                let cp = p.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+                if !cp.is_empty() {
+                    paths.push(cp.to_string());
+                }
+            }
+        }
+    }
+
+    let before = text[..start].trim_end();
+    let after = rest[end_rel + end_tag.len()..].trim_start();
+    let clean = match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{before}\n\n{after}"),
+    };
+
+    if paths.is_empty() {
+        (clean, None)
+    } else {
+        (clean, Some((reason, paths)))
     }
 }
 
 fn classify_message_kind(text: &str) -> &'static str {
     let lower = text.to_lowercase();
-    if lower.contains("propuesta de acción") || lower.contains("acción propuesta") {
-        "proposal"
-    } else if lower.contains("plan de acción") || (lower.contains("paso 1") && lower.contains("paso 2")) {
+    if lower.contains("plan:") || lower.contains("paso 1") || lower.contains("## plan") {
         "plan"
+    } else if lower.contains("propuesta de acción") || lower.contains("requiere autorización") {
+        "action_proposal"
     } else {
         "response"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_folder_request_block() {
+        let raw = "Para revisar tu proyecto necesito leer esas dos carpetas.\n\n\
+[POMA_REQUEST_FOLDERS]\n\
+motivo: Analizar el código fuente y las pruebas\n\
+rutas: C:\\Users\\Daniel\\ProyectoA | C:\\Users\\Daniel\\Docs\n\
+[/POMA_REQUEST_FOLDERS]";
+        let (clean, parsed) = parse_folder_request_block(raw);
+        assert_eq!(clean, "Para revisar tu proyecto necesito leer esas dos carpetas.");
+        let (reason, paths) = parsed.expect("should parse folder request");
+        assert_eq!(reason, "Analizar el código fuente y las pruebas");
+        assert_eq!(paths, vec!["C:\\Users\\Daniel\\ProyectoA", "C:\\Users\\Daniel\\Docs"]);
     }
 }

@@ -4,16 +4,25 @@ import { formatShortError } from "../lib/format";
 import type {
   AppOverview,
   ExternalProviderDescriptor,
+  FolderAccessRequestRecord,
   ModelInfo,
   NavSection,
   PendingAuthorization,
   ProviderStatus,
+  SystemAlert,
 } from "../lib/types";
 
 export interface ToastItem {
   id: string;
   tone: "success" | "error" | "info" | "warning";
   message: string;
+}
+
+export interface ActiveGeneration {
+  conversationId: string;
+  model: string;
+  startedAt: number;
+  text: string;
 }
 
 interface GuardianPromptState {
@@ -33,6 +42,8 @@ interface AppContextValue {
   selectedModelId: string;
   selectedModel: ModelInfo | null;
   discovering: boolean;
+  startingOllama: boolean;
+  startOllama: () => Promise<void>;
   monitoringIntervalMs: number;
   setMonitoringIntervalMs: (ms: number) => Promise<void>;
   refreshDiscovery: (silent?: boolean) => Promise<void>;
@@ -45,6 +56,14 @@ interface AppContextValue {
   guardianPrompt: GuardianPromptState | null;
   confirmWithGuardian: (auth: PendingAuthorization) => Promise<boolean>;
   resolveGuardianPrompt: (approved: boolean) => Promise<void>;
+  // v0.2.0 global persistent state
+  activeGenerations: Record<string, ActiveGeneration>;
+  beginGeneration: (conversationId: string, model: string) => void;
+  endGeneration: (conversationId: string) => void;
+  systemAlerts: SystemAlert[];
+  setSystemAlerts: (alerts: SystemAlert[]) => void;
+  pendingFolderRequests: FolderAccessRequestRecord[];
+  refreshFolderRequests: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -59,9 +78,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [selectedProviderId, setSelectedProviderId] = useState<string>("ollama-local");
   const [selectedModelId, setSelectedModelId] = useState<string>("");
   const [discovering, setDiscovering] = useState<boolean>(false);
+  const [startingOllama, setStartingOllama] = useState<boolean>(false);
   const [monitoringIntervalMs, setMonitoringIntervalState] = useState<number>(3000);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [guardianPrompt, setGuardianPrompt] = useState<GuardianPromptState | null>(null);
+  const [activeGenerations, setActiveGenerations] = useState<Record<string, ActiveGeneration>>({});
+  const [systemAlerts, setSystemAlerts] = useState<SystemAlert[]>([]);
+  const [pendingFolderRequests, setPendingFolderRequests] = useState<FolderAccessRequestRecord[]>([]);
   const initializedRef = useRef(false);
 
   const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
@@ -69,11 +92,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, 5000);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const beginGeneration = useCallback((conversationId: string, model: string) => {
+    setActiveGenerations((prev) => ({
+      ...prev,
+      [conversationId]: {
+        conversationId,
+        model,
+        startedAt: Date.now(),
+        text: "",
+      },
+    }));
+  }, []);
+
+  const endGeneration = useCallback((conversationId: string) => {
+    setActiveGenerations((prev) => {
+      if (!(conversationId in prev)) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
   }, []);
 
   const refreshOverview = useCallback(async () => {
@@ -95,6 +139,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pushToast("error", `No se pudo leer el estado local: ${formatShortError(err)}`);
     }
   }, [nativeReady, pushToast]);
+
+  const refreshFolderRequests = useCallback(async () => {
+    if (!nativeReady) return;
+    try {
+      const reqs = await api.listFolderAccessRequests(true);
+      setPendingFolderRequests(reqs);
+    } catch {
+      // ignore on init
+    }
+  }, [nativeReady]);
 
   const refreshDiscovery = useCallback(
     async (silent = false) => {
@@ -138,6 +192,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [nativeReady, pushToast]
   );
+
+  const startOllama = useCallback(async () => {
+    if (!nativeReady) return;
+    setStartingOllama(true);
+    try {
+      const msg = await api.startOllamaService();
+      pushToast("success", msg);
+      await refreshDiscovery(false);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    } finally {
+      setStartingOllama(false);
+    }
+  }, [nativeReady, pushToast, refreshDiscovery]);
 
   const selectModel = useCallback(
     async (providerId: string, modelId: string) => {
@@ -198,7 +266,84 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     initializedRef.current = true;
     void refreshOverview();
     void refreshDiscovery(true);
-  }, [refreshOverview, refreshDiscovery]);
+    void refreshFolderRequests();
+  }, [refreshOverview, refreshDiscovery, refreshFolderRequests]);
+
+  // Global event listeners so streaming chat, alerts, and Guardian folder requests persist across tab switches!
+  useEffect(() => {
+    if (!nativeReady) return;
+    const unlisteners: Array<() => void> = [];
+
+    void api
+      .onChatChunk((chunk) => {
+        setActiveGenerations((prev) => {
+          if (chunk.done) {
+            if (!(chunk.conversation_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[chunk.conversation_id];
+            return next;
+          }
+          const existing = prev[chunk.conversation_id];
+          return {
+            ...prev,
+            [chunk.conversation_id]: {
+              conversationId: chunk.conversation_id,
+              model: chunk.model || existing?.model || "",
+              startedAt: existing?.startedAt ?? Date.now(),
+              text: (existing?.text ?? "") + chunk.delta,
+            },
+          };
+        });
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onChatError(({ conversation_id }) => {
+        endGeneration(conversation_id);
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onChatCancelled(({ conversation_id }) => {
+        endGeneration(conversation_id);
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onSystemAlerts((alerts) => {
+        setSystemAlerts(alerts);
+        if (alerts.length > 0) {
+          pushToast("warning", `Alerta de sistema: ${alerts[0].title}`);
+        }
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onFolderAccessRequest((req) => {
+        setPendingFolderRequests((prev) => [req, ...prev.filter((r) => r.id !== req.id)]);
+        pushToast(
+          "warning",
+          `El modelo solicita acceso a ${req.requested_paths.length} carpeta(s). Revísalo en Poma Guardian.`
+        );
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onFolderAccessResolved((req) => {
+        setPendingFolderRequests((prev) => prev.filter((r) => r.id !== req.id));
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onAutomationRan((res) => {
+        pushToast("info", `Automatización '${res.name}': ${res.summary}`);
+      })
+      .then((u) => unlisteners.push(u));
+
+    return () => {
+      for (const u of unlisteners) u();
+    };
+  }, [nativeReady, endGeneration, pushToast]);
 
   const ollamaStatus = useMemo(
     () => providerStatuses.find((s) => s.kind === "ollama") ?? null,
@@ -223,6 +368,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       selectedModelId,
       selectedModel,
       discovering,
+      startingOllama,
+      startOllama,
       monitoringIntervalMs,
       setMonitoringIntervalMs,
       refreshDiscovery,
@@ -235,6 +382,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       guardianPrompt,
       confirmWithGuardian,
       resolveGuardianPrompt,
+      activeGenerations,
+      beginGeneration,
+      endGeneration,
+      systemAlerts,
+      setSystemAlerts,
+      pendingFolderRequests,
+      refreshFolderRequests,
     }),
     [
       activeSection,
@@ -247,6 +401,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       selectedModelId,
       selectedModel,
       discovering,
+      startingOllama,
+      startOllama,
       monitoringIntervalMs,
       setMonitoringIntervalMs,
       refreshDiscovery,
@@ -259,6 +415,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       guardianPrompt,
       confirmWithGuardian,
       resolveGuardianPrompt,
+      activeGenerations,
+      beginGeneration,
+      endGeneration,
+      systemAlerts,
+      pendingFolderRequests,
+      refreshFolderRequests,
     ]
   );
 

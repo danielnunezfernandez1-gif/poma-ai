@@ -1,35 +1,80 @@
-import { Cpu, HardDrive, MemoryStick, Pause, Play, RefreshCw, Tv2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Monitor,
+  Pause,
+  Play,
+  RefreshCw,
+  Thermometer,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { MetricSparkline, UsageBar } from "../components/MetricSparkline";
+import { MetricSparkline } from "../components/MetricSparkline";
 import { formatBytes, formatUptime } from "../lib/format";
 import { api } from "../lib/tauri";
 import type { SystemSnapshot } from "../lib/types";
 import { useApp } from "../store/appStore";
 
+const MAX_POINTS = 36;
+
 export function SystemView() {
-  const { nativeReady, monitoringIntervalMs, setMonitoringIntervalMs } = useApp();
-  const [snapshot, setSnapshot] = useState<SystemSnapshot | null>(null);
+  const { monitoringIntervalMs, setMonitoringIntervalMs, nativeReady, systemAlerts, setSystemAlerts } = useApp();
+  const [snap, setSnap] = useState<SystemSnapshot | null>(null);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
+  const [cpuTempHistory, setCpuTempHistory] = useState<number[]>([]);
   const [ramHistory, setRamHistory] = useState<number[]>([]);
+  const [ramTempHistory, setRamTempHistory] = useState<number[]>([]);
+  const [gpuUsageHistory, setGpuUsageHistory] = useState<number[]>([]);
+  const [gpuVramHistory, setGpuVramHistory] = useState<number[]>([]);
+  const [gpuTempHistory, setGpuTempHistory] = useState<number[]>([]);
+
+  const [openCpu, setOpenCpu] = useState(true);
+  const [openRam, setOpenRam] = useState(true);
+  const [openGpu, setOpenGpu] = useState(true);
+
   const [paused, setPaused] = useState(false);
+  const [loading, setLoading] = useState(false);
 
   const poll = useCallback(
     async (withSoftware = false) => {
       if (!nativeReady) return;
+      setLoading(true);
       try {
-        const snap = await api.getSystemSnapshot(true, withSoftware);
-        setSnapshot((prev) =>
-          withSoftware || !prev
-            ? snap
-            : { ...snap, software: prev.software }
-        );
-        setCpuHistory((h) => [...h.slice(-29), snap.cpu.usage_percent]);
-        setRamHistory((h) => [...h.slice(-29), snap.memory.usage_percent]);
-      } catch {
-        // ignore transient read error
+        const [data, alerts] = await Promise.all([
+          api.getSystemSnapshot(true, withSoftware),
+          api.evaluateSystemAlerts(),
+        ]);
+        setSnap(data);
+        setSystemAlerts(alerts);
+
+        setCpuHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), data.cpu.usage_percent]);
+        if (data.cpu.temperature_c !== null) {
+          setCpuTempHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), data.cpu.temperature_c as number]);
+        }
+        setRamHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), data.memory.usage_percent]);
+        if (data.memory.temperature_c !== null) {
+          setRamTempHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), data.memory.temperature_c as number]);
+        }
+        const g0 = data.gpus[0];
+        if (g0) {
+          if (g0.usage_percent !== null) {
+            setGpuUsageHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), g0.usage_percent as number]);
+          }
+          if (g0.vram_usage_percent !== null) {
+            setGpuVramHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), g0.vram_usage_percent as number]);
+          }
+          if (g0.temperature_c !== null) {
+            setGpuTempHistory((prev) => [...prev.slice(-(MAX_POINTS - 1)), g0.temperature_c as number]);
+          }
+        }
+      } finally {
+        setLoading(false);
       }
     },
-    [nativeReady]
+    [nativeReady, setSystemAlerts]
   );
 
   useEffect(() => {
@@ -37,40 +82,53 @@ export function SystemView() {
   }, [poll]);
 
   useEffect(() => {
-    if (!nativeReady || paused) return;
+    if (paused || !nativeReady) return;
     const id = window.setInterval(() => {
-      if (!document.hidden) {
+      if (document.visibilityState === "visible") {
         void poll(false);
       }
     }, monitoringIntervalMs);
     return () => window.clearInterval(id);
-  }, [nativeReady, paused, monitoringIntervalMs, poll]);
+  }, [paused, monitoringIntervalMs, poll, nativeReady]);
 
-  if (!nativeReady) {
-    return (
-      <div className="poma-panel p-8 text-center max-w-xl mx-auto mt-10 space-y-2">
-        <h2 className="text-base font-semibold text-mist-100">Monitorización nativa no disponible</h2>
-        <p className="text-xs text-mist-400">
-          Ejecuta la aplicación de escritorio Poma AI para recopilar métricas reales de CPU, RAM,
-          almacenamiento, procesos y GPU.
-        </p>
-      </div>
-    );
-  }
+  const cpuAlert = systemAlerts.find((a) => a.component === "cpu");
+  const ramAlert = systemAlerts.find((a) => a.component === "ram");
+  const gpuAlert = systemAlerts.find((a) => a.component === "gpu");
 
   return (
-    <div className="space-y-5 max-w-[1400px] mx-auto">
+    <div className="mx-auto max-w-6xl space-y-5">
+      {/* Alert banner */}
+      {systemAlerts.length > 0 && (
+        <div className="rounded-xl border border-red-500/40 bg-red-950/35 p-4 space-y-1.5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-red-200">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-80" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-red-500" />
+            </span>
+            <AlertTriangle className="h-4 w-4 text-red-400" />
+            Alertas activas de rendimiento / temperatura ({systemAlerts.length})
+          </div>
+          <ul className="space-y-1 pl-6 text-xs text-red-100/90 list-disc">
+            {systemAlerts.map((a, idx) => (
+              <li key={`${a.component}-${a.metric}-${idx}`}>
+                <strong>{a.title}:</strong> {a.message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs text-mist-400">
-          {snapshot ? (
+          {snap ? (
             <>
-              {snapshot.software.os_name} {snapshot.software.os_version} · Equipo{" "}
-              <span className="text-mist-200">{snapshot.software.host_name}</span> · Activo{" "}
-              {formatUptime(snapshot.software.uptime_seconds)}
+              {snap.software.os_name} {snap.software.os_version} · Equipo{" "}
+              <span className="text-mist-200">{snap.software.host_name}</span> · Activo{" "}
+              {formatUptime(snap.software.uptime_seconds)}
             </>
           ) : (
-            "Cargando telemetría..."
+            "Recopilando telemetría real del sistema..."
           )}
         </div>
 
@@ -97,207 +155,294 @@ export function SystemView() {
           <button
             type="button"
             onClick={() => void poll(true)}
+            disabled={loading}
             className="poma-btn-secondary !py-1.5 !text-xs"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Actualizar
           </button>
         </div>
       </div>
 
-      {/* CPU & RAM sparklines */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <div className="poma-panel p-5 space-y-3">
-          <div className="flex items-start justify-between">
-            <div>
-              <div className="flex items-center gap-2 text-xs text-mist-400">
-                <Cpu className="h-4 w-4 text-emerald-400" />
-                CPU
-              </div>
-              <div className="text-2xl font-semibold text-mist-100 mt-1">
-                {snapshot ? `${snapshot.cpu.usage_percent.toFixed(1)}%` : "—"}
-              </div>
-              <div className="text-2xs text-mist-400 truncate max-w-md">
-                {snapshot?.cpu.brand}
-              </div>
+      {/* Collapsible CPU Card */}
+      <div
+        className={`poma-panel p-5 space-y-3 ${
+          cpuAlert ? "!border-red-500/50 bg-red-950/15" : ""
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setOpenCpu((v) => !v)}
+          className="flex w-full items-start justify-between gap-4 text-left"
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs text-mist-400">
+              {openCpu ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+              <Cpu className="h-4 w-4 text-emerald-400" />
+              Procesador (CPU)
+              {cpuAlert && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-red-500/20 px-2 py-0.5 text-2xs font-medium text-red-300 border border-red-500/40">
+                  <span className="h-1.5 w-1.5 rounded-full bg-red-400 animate-ping" />
+                  Alerta
+                </span>
+              )}
             </div>
-            <div className="text-right text-2xs text-mist-400 space-y-1">
-              <div>{snapshot?.cpu.core_count ?? "—"} hilos</div>
-              <div>
-                {snapshot?.cpu.frequency_mhz != null
-                  ? `${snapshot.cpu.frequency_mhz} MHz`
-                  : "Frecuencia N/D"}
-              </div>
-              <div>
-                {snapshot?.cpu.temperature_c != null
-                  ? `${snapshot.cpu.temperature_c.toFixed(0)} °C`
-                  : "Sensor térmico N/D"}
-              </div>
+            <div className="flex items-baseline gap-4 pl-6">
+              <span className="text-2xl font-semibold text-mist-100">
+                {snap ? `${snap.cpu.usage_percent.toFixed(1)}%` : "—"}
+              </span>
+              <span className="inline-flex items-center gap-1 text-sm text-mist-300">
+                <Thermometer className="h-3.5 w-3.5 text-amber-400" />
+                {snap?.cpu.temperature_c != null
+                  ? `${snap.cpu.temperature_c.toFixed(1)} °C`
+                  : "Sensor térmico no expuesto"}
+              </span>
+            </div>
+            <div className="pl-6 text-xs text-mist-400 truncate max-w-[480px]">
+              {snap?.cpu.brand ?? "—"}
             </div>
           </div>
-          <MetricSparkline values={cpuHistory} max={100} color="#10b981" />
-        </div>
+          <div className="text-right text-xs text-mist-400 space-y-1 shrink-0">
+            <div>{snap ? `${snap.cpu.core_count} hilos` : ""}</div>
+            <div>{snap?.cpu.frequency_mhz ? `${snap.cpu.frequency_mhz} MHz` : ""}</div>
+          </div>
+        </button>
 
-        <div className="poma-panel p-5 space-y-3">
-          <div className="flex items-start justify-between">
-            <div>
-              <div className="flex items-center gap-2 text-xs text-mist-400">
-                <MemoryStick className="h-4 w-4 text-emerald-400" />
-                Memoria RAM
+        {openCpu && (
+          <div className="grid grid-cols-1 gap-4 pt-2 border-t border-emerald-500/10 md:grid-cols-2">
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">
+                Porcentaje de uso (%)
               </div>
-              <div className="text-2xl font-semibold text-mist-100 mt-1">
-                {snapshot ? `${snapshot.memory.usage_percent.toFixed(1)}%` : "—"}
-              </div>
-              <div className="text-2xs text-mist-400">
-                {snapshot
-                  ? `${formatBytes(snapshot.memory.used_bytes)} usadas · ${formatBytes(snapshot.memory.available_bytes)} disponibles`
-                  : "—"}
-              </div>
+              <MetricSparkline values={cpuHistory} max={100} />
             </div>
-            <div className="text-right text-2xs text-mist-400 space-y-1">
-              <div>Total: {formatBytes(snapshot?.memory.total_bytes)}</div>
-              <div>
-                Swap: {formatBytes(snapshot?.memory.swap_used_bytes)} /{" "}
-                {formatBytes(snapshot?.memory.swap_total_bytes)}
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">
+                Temperatura CPU (°C)
               </div>
+              {cpuTempHistory.length > 0 ? (
+                <MetricSparkline values={cpuTempHistory} max={110} color="#f59e0b" />
+              ) : (
+                <div className="flex h-[56px] items-center rounded-lg border border-emerald-500/10 bg-obsidian-950/60 px-3 text-xs text-mist-500">
+                  El hardware/Windows no expone zona térmica sin controlador de sensores.
+                </div>
+              )}
             </div>
           </div>
-          <MetricSparkline values={ramHistory} max={100} color="#34d399" />
-        </div>
+        )}
       </div>
 
-      {/* GPUs & Disks */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <div className="poma-panel p-5 space-y-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-mist-100">
-            <Tv2 className="h-4 w-4 text-emerald-400" />
-            GPU
-          </div>
-          {snapshot && snapshot.gpus.length > 0 ? (
-            <div className="space-y-3">
-              {snapshot.gpus.map((g, idx) => (
-                <div key={idx} className="rounded-lg bg-obsidian-950 p-3.5 border border-emerald-500/10 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-mist-100">{g.name}</span>
-                    <span className="text-[10px] text-mist-400">{g.source}</span>
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-2xs text-mist-300">
-                    <div>Uso: {g.usage_percent != null ? `${g.usage_percent.toFixed(0)}%` : "N/D"}</div>
-                    <div>
-                      VRAM:{" "}
-                      {g.vram_used_bytes != null && g.vram_total_bytes != null
-                        ? `${formatBytes(g.vram_used_bytes)} / ${formatBytes(g.vram_total_bytes)}`
-                        : "N/D"}
-                    </div>
-                    <div>Temp: {g.temperature_c != null ? `${g.temperature_c.toFixed(0)} °C` : "N/D"}</div>
-                    <div>Potencia: {g.power_watts != null ? `${g.power_watts.toFixed(0)} W` : "N/D"}</div>
-                  </div>
-                  {g.driver_version && (
-                    <div className="text-[10px] text-mist-500">Controlador: {g.driver_version}</div>
-                  )}
-                </div>
-              ))}
+      {/* Collapsible RAM Card */}
+      <div
+        className={`poma-panel p-5 space-y-3 ${
+          ramAlert ? "!border-red-500/50 bg-red-950/15" : ""
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setOpenRam((v) => !v)}
+          className="flex w-full items-start justify-between gap-4 text-left"
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs text-mist-400">
+              {openRam ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+              <MemoryStick className="h-4 w-4 text-emerald-400" />
+              Memoria RAM
+              {ramAlert && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-red-500/20 px-2 py-0.5 text-2xs font-medium text-red-300 border border-red-500/40">
+                  <span className="h-1.5 w-1.5 rounded-full bg-red-400 animate-ping" />
+                  Alerta
+                </span>
+              )}
             </div>
-          ) : (
-            <p className="text-xs text-mist-400 leading-relaxed">
-              No se detectó telemetría NVIDIA (`nvidia-smi` no disponible en este equipo). Poma AI no
-              inventa métricas de GPU cuando el controlador no las expone.
-            </p>
-          )}
-        </div>
+            <div className="flex items-baseline gap-4 pl-6">
+              <span className="text-2xl font-semibold text-mist-100">
+                {snap ? `${snap.memory.usage_percent.toFixed(1)}%` : "—"}
+              </span>
+              <span className="inline-flex items-center gap-1 text-sm text-mist-300">
+                <Thermometer className="h-3.5 w-3.5 text-amber-400" />
+                {snap?.memory.temperature_c != null
+                  ? `${snap.memory.temperature_c.toFixed(1)} °C`
+                  : "Sensor DIMM no expuesto"}
+              </span>
+            </div>
+            <div className="pl-6 text-xs text-mist-400">
+              {snap
+                ? `${formatBytes(snap.memory.used_bytes)} usadas · ${formatBytes(snap.memory.available_bytes)} disponibles`
+                : "—"}
+            </div>
+          </div>
+          <div className="text-right text-xs text-mist-400 space-y-1 shrink-0">
+            <div>Total: {snap ? formatBytes(snap.memory.total_bytes) : "—"}</div>
+            <div>
+              Swap:{" "}
+              {snap
+                ? `${formatBytes(snap.memory.swap_used_bytes)} / ${formatBytes(snap.memory.swap_total_bytes)}`
+                : "—"}
+            </div>
+          </div>
+        </button>
 
+        {openRam && (
+          <div className="grid grid-cols-1 gap-4 pt-2 border-t border-emerald-500/10 md:grid-cols-2">
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">
+                Uso de RAM (%)
+              </div>
+              <MetricSparkline values={ramHistory} max={100} color="#34d399" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">
+                Temperatura RAM (°C)
+              </div>
+              {ramTempHistory.length > 0 ? (
+                <MetricSparkline values={ramTempHistory} max={100} color="#f59e0b" />
+              ) : (
+                <div className="flex h-[56px] items-center rounded-lg border border-emerald-500/10 bg-obsidian-950/60 px-3 text-xs text-mist-500">
+                  Tus módulos RAM o el SO no exponen sensor térmico SPD (no se inventan métricas).
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible GPU Card */}
+      <div
+        className={`poma-panel p-5 space-y-3 ${
+          gpuAlert ? "!border-red-500/50 bg-red-950/15" : ""
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => setOpenGpu((v) => !v)}
+          className="flex w-full items-start justify-between gap-4 text-left"
+        >
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs text-mist-400">
+              {openGpu ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+              <Monitor className="h-4 w-4 text-emerald-400" />
+              Tarjeta gráfica (GPU & VRAM)
+              {gpuAlert && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-red-500/20 px-2 py-0.5 text-2xs font-medium text-red-300 border border-red-500/40">
+                  <span className="h-1.5 w-1.5 rounded-full bg-red-400 animate-ping" />
+                  Alerta
+                </span>
+              )}
+            </div>
+            {snap && snap.gpus.length > 0 ? (
+              <div className="flex flex-wrap items-baseline gap-4 pl-6">
+                <span className="text-xl font-semibold text-mist-100">{snap.gpus[0].name}</span>
+                <span className="text-sm text-emerald-300">
+                  Uso: {snap.gpus[0].usage_percent != null ? `${snap.gpus[0].usage_percent.toFixed(0)}%` : "N/D"}
+                </span>
+                <span className="text-sm text-cyan-300">
+                  VRAM:{" "}
+                  {snap.gpus[0].vram_usage_percent != null
+                    ? `${snap.gpus[0].vram_usage_percent.toFixed(1)}%`
+                    : "N/D"}
+                </span>
+                <span className="inline-flex items-center gap-1 text-sm text-amber-300">
+                  <Thermometer className="h-3.5 w-3.5" />
+                  {snap.gpus[0].temperature_c != null ? `${snap.gpus[0].temperature_c.toFixed(0)} °C` : "N/D"}
+                </span>
+              </div>
+            ) : (
+              <div className="pl-6 text-xs text-mist-400">
+                No se detectó telemetría NVIDIA (nvidia-smi no disponible en este equipo).
+              </div>
+            )}
+          </div>
+          {snap && snap.gpus.length > 0 && (
+            <div className="text-right text-xs text-mist-400 space-y-1 shrink-0">
+              <div>
+                {snap.gpus[0].vram_used_bytes != null && snap.gpus[0].vram_total_bytes != null
+                  ? `${formatBytes(snap.gpus[0].vram_used_bytes)} / ${formatBytes(snap.gpus[0].vram_total_bytes)}`
+                  : ""}
+              </div>
+              <div>
+                {snap.gpus[0].power_watts != null ? `${snap.gpus[0].power_watts.toFixed(0)} W` : ""}
+                {snap.gpus[0].clock_mhz != null ? ` · ${snap.gpus[0].clock_mhz} MHz` : ""}
+              </div>
+            </div>
+          )}
+        </button>
+
+        {openGpu && snap && snap.gpus.length > 0 && (
+          <div className="grid grid-cols-1 gap-4 pt-2 border-t border-emerald-500/10 md:grid-cols-3">
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">Uso GPU (%)</div>
+              <MetricSparkline values={gpuUsageHistory} max={100} color="#10b981" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">Uso VRAM (%)</div>
+              <MetricSparkline values={gpuVramHistory} max={100} color="#22d3ee" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-2xs uppercase tracking-wider text-mist-400">Temperatura GPU (°C)</div>
+              <MetricSparkline values={gpuTempHistory} max={105} color="#f59e0b" />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Disks + Processes + Software */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="poma-panel p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-mist-100">
             <HardDrive className="h-4 w-4 text-emerald-400" />
             Almacenamiento
           </div>
-          <div className="space-y-3 max-h-56 overflow-y-auto pr-1">
-            {snapshot?.disks.map((d) => (
-              <div key={d.mount_point} className="space-y-1.5">
+          <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+            {snap?.disks.map((d) => (
+              <div key={`${d.name}-${d.mount_point}`} className="space-y-1">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-mono text-mist-200">
+                  <span className="font-medium text-mist-200 truncate">
                     {d.mount_point}{" "}
-                    <span className="text-mist-500 text-2xs">({d.file_system})</span>
+                    <span className="text-mist-500 font-normal">({d.file_system || "FS"})</span>
                   </span>
-                  <span className="text-mist-300">
+                  <span className="text-mist-400 shrink-0">
                     {formatBytes(d.available_bytes)} libres / {formatBytes(d.total_bytes)}
                   </span>
                 </div>
-                <UsageBar percent={d.usage_percent} />
+                <div className="h-1.5 w-full rounded-full bg-obsidian-950 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      d.usage_percent >= 90 ? "bg-red-400" : d.usage_percent >= 80 ? "bg-amber-400" : "bg-emerald-500"
+                    }`}
+                    style={{ width: `${Math.min(100, d.usage_percent)}%` }}
+                  />
+                </div>
               </div>
             ))}
           </div>
         </div>
-      </div>
 
-      {/* Top Processes & Software */}
-      <div className="grid gap-4 lg:grid-cols-[1.4fr_1fr]">
         <div className="poma-panel p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-mist-100">
-              Procesos principales por memoria ({snapshot?.process_count ?? 0})
-            </h3>
+          <div className="text-sm font-semibold text-mist-100">
+            Procesos principales por memoria ({snap?.process_count ?? 0})
           </div>
-          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+          <div className="max-h-60 overflow-y-auto">
             <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-obsidian-900 text-mist-400 border-b border-emerald-500/10">
+              <thead className="text-2xs uppercase text-mist-500 border-b border-emerald-500/10">
                 <tr>
-                  <th className="py-2 pr-3 font-medium">PID</th>
-                  <th className="py-2 pr-3 font-medium">Proceso</th>
-                  <th className="py-2 pr-3 font-medium text-right">CPU</th>
-                  <th className="py-2 font-medium text-right">RAM</th>
+                  <th className="py-1.5">PID</th>
+                  <th className="py-1.5">Proceso</th>
+                  <th className="py-1.5 text-right">CPU</th>
+                  <th className="py-1.5 text-right">RAM</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-emerald-500/5">
-                {snapshot?.top_processes.map((p) => (
-                  <tr key={p.pid} className="hover:bg-obsidian-800/50">
-                    <td className="py-1.5 pr-3 font-mono text-mist-500">{p.pid}</td>
-                    <td className="py-1.5 pr-3 text-mist-200 truncate max-w-[240px]">{p.name}</td>
-                    <td className="py-1.5 pr-3 text-right font-mono text-mist-300">
-                      {p.cpu_percent.toFixed(1)}%
-                    </td>
-                    <td className="py-1.5 text-right font-mono text-emerald-300">
-                      {formatBytes(p.memory_bytes)}
-                    </td>
+                {snap?.top_processes.map((p) => (
+                  <tr key={p.pid} className="hover:bg-obsidian-850/60">
+                    <td className="py-1.5 font-mono text-mist-500">{p.pid}</td>
+                    <td className="py-1.5 text-mist-200 truncate max-w-[160px]">{p.name}</td>
+                    <td className="py-1.5 text-right text-mist-300">{p.cpu_percent.toFixed(1)}%</td>
+                    <td className="py-1.5 text-right text-emerald-300">{formatBytes(p.memory_bytes)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
-        </div>
-
-        <div className="poma-panel p-5 space-y-4">
-          <div>
-            <h3 className="text-sm font-semibold text-mist-100">Inicio y software</h3>
-            <p className="text-2xs text-mist-400 mt-0.5">{snapshot?.software.note}</p>
-          </div>
-          <div className="space-y-2">
-            <div className="text-xs font-medium text-mist-300">
-              Aplicaciones de inicio ({snapshot?.software.startup_items.length ?? 0})
-            </div>
-            <div className="max-h-24 overflow-y-auto flex flex-wrap gap-1.5">
-              {snapshot?.software.startup_items.length ? (
-                snapshot.software.startup_items.map((item) => (
-                  <span key={item} className="poma-badge bg-obsidian-950 text-mist-300 border border-emerald-500/10 text-[10px]">
-                    {item}
-                  </span>
-                ))
-              ) : (
-                <span className="text-2xs text-mist-500">Sin elementos detectados.</span>
-              )}
-            </div>
-          </div>
-          <div className="space-y-2">
-            <div className="text-xs font-medium text-mist-300">
-              Aplicaciones instaladas (muestra: {snapshot?.software.installed_apps_count ?? 0})
-            </div>
-            <div className="max-h-28 overflow-y-auto flex flex-wrap gap-1.5">
-              {snapshot?.software.installed_apps_sample.slice(0, 24).map((app) => (
-                <span key={app} className="rounded bg-obsidian-950 px-2 py-0.5 text-[10px] text-mist-400 border border-emerald-500/10">
-                  {app}
-                </span>
-              ))}
-            </div>
           </div>
         </div>
       </div>

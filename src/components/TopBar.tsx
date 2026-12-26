@@ -1,22 +1,30 @@
-import { RefreshCw } from "lucide-react";
+import { Play, RefreshCw } from "lucide-react";
 import type { NavSection } from "../lib/types";
 import { useApp } from "../store/appStore";
 import { ModelSelector } from "./ModelSelector";
 
 const TITLES: Record<NavSection, { title: string; subtitle: string }> = {
   home: { title: "Centro de control", subtitle: "Estado general de Poma AI y tu equipo" },
-  chat: { title: "Chat", subtitle: "Conversación local con streaming y cambio de modelo" },
-  files: { title: "Poma Files", subtitle: "Acceso restringido a carpetas autorizadas" },
-  system: { title: "Poma System", subtitle: "Monitorización real bajo demanda" },
-  optimizer: { title: "Poma Optimizer", subtitle: "Diagnóstico basado en evidencia" },
-  automations: { title: "Automatizaciones", subtitle: "Arquitectura preparada para v0.2.0" },
+  chat: { title: "Chat", subtitle: "Proyectos, modelos independientes por chat y acceso mediado por Guardian" },
+  files: { title: "Poma Guardian", subtitle: "Solicitudes de acceso del modelo, carpetas autorizadas y control seguro" },
+  system: { title: "Poma System", subtitle: "Monitorización real, gráficas desplegables y alertas térmicas" },
+  optimizer: { title: "Poma Optimizer", subtitle: "Diagnóstico basado en evidencia y soluciones autorizadas" },
+  automations: { title: "Automatizaciones", subtitle: "Flujos locales bajo control de Poma Guardian" },
   history: { title: "Historial y Auditoría", subtitle: "Registro de Poma Guardian y copias de seguridad" },
   version: { title: "Versión y Actualizaciones", subtitle: "Versión instalada, comprobación y actualización integrada" },
-  settings: { title: "Configuración", subtitle: "Proveedores, permisos, monitorización y datos" },
+  settings: { title: "Configuración", subtitle: "Proveedores, segundo plano, alertas, permisos y datos" },
 };
 
 export function TopBar() {
-  const { activeSection, discovering, refreshDiscovery, nativeReady } = useApp();
+  const {
+    activeSection,
+    discovering,
+    refreshDiscovery,
+    nativeReady,
+    ollamaStatus,
+    startingOllama,
+    startOllama,
+  } = useApp();
   const meta = TITLES[activeSection];
 
   return (
@@ -33,6 +41,18 @@ export function TopBar() {
           <span className="poma-badge bg-amber-500/15 text-amber-300 border border-amber-500/30">
             Vista previa web
           </span>
+        )}
+        {nativeReady && !ollamaStatus?.reachable && (
+          <button
+            type="button"
+            onClick={() => void startOllama()}
+            disabled={startingOllama}
+            title="Ejecutar el servicio local de Ollama"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {startingOllama ? "Iniciando Ollama..." : "Ejecutar Ollama"}
+          </button>
         )}
         <button
           type="button"

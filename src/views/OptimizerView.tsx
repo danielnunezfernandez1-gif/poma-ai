@@ -1,27 +1,25 @@
-import { AlertTriangle, CheckCircle2, Info, PlayCircle, ShieldCheck } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, Play, ShieldCheck, Wrench } from "lucide-react";
 import { useState } from "react";
 import { formatShortError } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { OptimizationFinding } from "../lib/types";
+import type { OptimizationFinding, SystemSnapshot } from "../lib/types";
 import { useApp } from "../store/appStore";
 
 export function OptimizerView() {
-  const { nativeReady, pushToast } = useApp();
+  const { pushToast, nativeReady, confirmWithGuardian } = useApp();
+  const [snap, setSnap] = useState<SystemSnapshot | null>(null);
   const [findings, setFindings] = useState<OptimizationFinding[]>([]);
   const [running, setRunning] = useState(false);
-  const [hasRun, setHasRun] = useState(false);
+  const [fixingId, setFixingId] = useState<string | null>(null);
 
   const runAnalysis = async () => {
-    if (!nativeReady) {
-      pushToast("warning", "Requiere la aplicación nativa Poma AI.");
-      return;
-    }
+    if (!nativeReady) return;
     setRunning(true);
     try {
-      const [, list] = await api.runOptimizerAnalysis();
-      setFindings(list);
-      setHasRun(true);
-      pushToast("success", `Análisis completado: ${list.length} observación(es).`);
+      const [s, f] = await api.runOptimizerAnalysis();
+      setSnap(s);
+      setFindings(f);
+      pushToast("info", `Diagnóstico completado · ${f.length} hallazgo(s)`);
     } catch (err) {
       pushToast("error", formatShortError(err));
     } finally {
@@ -29,134 +27,161 @@ export function OptimizerView() {
     }
   };
 
-  const renderCategory = (
-    cat: OptimizationFinding["category"],
-    title: string,
-    subtitle: string,
-    icon: typeof AlertTriangle,
-    badgeClass: string
-  ) => {
-    const items = findings.filter((f) => f.category === cat);
-    const Icon = icon;
-    return (
-      <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <Icon className="h-4 w-4 text-emerald-400" />
-          <h3 className="text-sm font-semibold text-mist-100">{title}</h3>
-          <span className="text-2xs text-mist-400">· {subtitle}</span>
-          <span className={`ml-auto poma-badge ${badgeClass}`}>{items.length}</span>
-        </div>
+  const handleAuthorizeAndFix = async (finding: OptimizationFinding) => {
+    if (!finding.fix_action) return;
+    setFixingId(finding.id);
+    try {
+      const auth = await api.requestOptimizerFix(
+        finding.fix_action.action_id,
+        finding.fix_action.target
+      );
+      const approved = await confirmWithGuardian(auth);
+      if (!approved) return;
 
-        {items.length === 0 ? (
-          <div className="poma-panel p-4 text-xs text-mist-500">
-            No se encontraron elementos en esta categoría durante el último análisis.
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {items.map((f) => (
-              <div key={f.id} className="poma-panel p-4 space-y-3">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h4 className="text-sm font-semibold text-mist-100">{f.title}</h4>
-                    <p className="text-xs text-mist-300 mt-0.5">{f.diagnosis}</p>
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[10px]">
-                    <span className="rounded bg-obsidian-950 px-2 py-0.5 text-mist-300 border border-emerald-500/15 uppercase">
-                      {f.severity}
-                    </span>
-                    <span className="rounded bg-forest-900 px-2 py-0.5 text-emerald-300 border border-emerald-500/20">
-                      {f.reversible ? "Reversible" : "Requiere cautela"}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="grid gap-2.5 md:grid-cols-2 text-xs">
-                  <div className="rounded-lg bg-obsidian-950 p-3 border border-emerald-500/10">
-                    <div className="text-2xs text-mist-400 uppercase">Evidencia</div>
-                    <div className="mt-1 text-mist-200">{f.evidence}</div>
-                  </div>
-                  <div className="rounded-lg bg-obsidian-950 p-3 border border-emerald-500/10">
-                    <div className="text-2xs text-mist-400 uppercase">Cambio propuesto</div>
-                    <div className="mt-1 text-mist-200">{f.proposed_change}</div>
-                  </div>
-                  <div className="rounded-lg bg-obsidian-950 p-3 border border-emerald-500/10">
-                    <div className="text-2xs text-emerald-400 uppercase">Beneficio esperado</div>
-                    <div className="mt-1 text-mist-200">{f.expected_benefit}</div>
-                  </div>
-                  <div className="rounded-lg bg-obsidian-950 p-3 border border-emerald-500/10">
-                    <div className="text-2xs text-amber-400 uppercase">Riesgos</div>
-                    <div className="mt-1 text-mist-200">{f.risks}</div>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between pt-1 text-2xs text-mist-400">
-                  <span className="flex items-center gap-1.5">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                    {f.requires_authorization
-                      ? "Requiere autorización explícita antes de aplicar cualquier acción."
-                      : "Recomendación informativa de bajo riesgo."}
-                  </span>
-                  <span className="text-mist-500">Sin aplicación automática</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-    );
+      const res = await api.executeOptimizerFix(
+        auth.id,
+        finding.fix_action.action_id,
+        finding.fix_action.target
+      );
+      pushToast("success", res.summary);
+      // Re-run diagnosis to reflect improved state
+      await runAnalysis();
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    } finally {
+      setFixingId(null);
+    }
   };
 
+  const confirmed = findings.filter((f) => f.category === "confirmed");
+  const possible = findings.filter((f) => f.category === "possible");
+  const general = findings.filter((f) => f.category === "general");
+
+  const renderGroup = (
+    title: string,
+    items: OptimizationFinding[],
+    badgeCls: string,
+    icon: JSX.Element
+  ) => (
+    <section className="space-y-3">
+      <div className="flex items-center gap-2 text-sm font-semibold text-mist-100">
+        {icon}
+        <span>{title}</span>
+        <span className={`poma-badge ${badgeCls}`}>{items.length}</span>
+      </div>
+      {items.length === 0 ? (
+        <div className="poma-panel p-4 text-xs text-mist-500">
+          Sin hallazgos en esta categoría.
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {items.map((f) => (
+            <article key={f.id} className="poma-panel p-5 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-mist-100">{f.title}</h3>
+                  <p className="text-xs text-mist-300 mt-0.5">{f.diagnosis}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="poma-badge bg-obsidian-800 text-mist-300 border border-emerald-500/15">
+                    {f.reversible ? "Reversible" : "Irreversible"}
+                  </span>
+                  {f.requires_authorization && (
+                    <span className="poma-badge bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                      <ShieldCheck className="h-3 w-3" />
+                      Requiere autorización
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 text-xs md:grid-cols-2">
+                <div className="rounded-lg bg-obsidian-950/70 p-3 border border-emerald-500/10">
+                  <div className="text-2xs uppercase tracking-wider text-mist-500 mb-1">Evidencia</div>
+                  <div className="text-mist-200">{f.evidence}</div>
+                </div>
+                <div className="rounded-lg bg-obsidian-950/70 p-3 border border-emerald-500/10">
+                  <div className="text-2xs uppercase tracking-wider text-mist-500 mb-1">Cambio propuesto</div>
+                  <div className="text-mist-200">{f.proposed_change}</div>
+                </div>
+                <div className="rounded-lg bg-obsidian-950/70 p-3 border border-emerald-500/10">
+                  <div className="text-2xs uppercase tracking-wider text-mist-500 mb-1">Beneficio esperado</div>
+                  <div className="text-emerald-200">{f.expected_benefit}</div>
+                </div>
+                <div className="rounded-lg bg-obsidian-950/70 p-3 border border-emerald-500/10">
+                  <div className="text-2xs uppercase tracking-wider text-mist-500 mb-1">Riesgos</div>
+                  <div className="text-amber-200/90">{f.risks}</div>
+                </div>
+              </div>
+
+              {f.fix_action && (
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-emerald-500/10">
+                  <span className="text-xs text-mist-400">{f.fix_action.description}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleAuthorizeAndFix(f)}
+                    disabled={fixingId === f.id || !nativeReady}
+                    className="poma-btn-primary !py-1.5 !text-xs shrink-0"
+                  >
+                    <Wrench className="h-3.5 w-3.5" />
+                    {fixingId === f.id ? "Ejecutando..." : f.fix_action.label}
+                  </button>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+
   return (
-    <div className="space-y-6 max-w-5xl mx-auto">
-      <div className="poma-panel p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div className="mx-auto max-w-5xl space-y-6">
+      <div className="poma-panel p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
-          <h2 className="text-base font-semibold text-mist-100">Diagnóstico inteligente del equipo</h2>
-          <p className="text-xs text-mist-400 max-w-2xl">
-            Analiza CPU, memoria, almacenamiento, GPU y arranque con datos reales. Poma Optimizer
-            nunca modifica servicios ni el registro de Windows automáticamente.
+          <h2 className="text-base font-semibold text-mist-100">Diagnóstico y soluciones autorizadas</h2>
+          <p className="text-xs text-mist-400">
+            Analiza CPU, memoria, almacenamiento, GPU y arranque con datos reales. Nunca aplica cambios sin tu confirmación en Poma Guardian.
           </p>
         </div>
         <button
           type="button"
-          disabled={running || !nativeReady}
           onClick={() => void runAnalysis()}
-          className="poma-btn-primary shrink-0"
+          disabled={running || !nativeReady}
+          className="poma-btn-primary"
         >
-          <PlayCircle className="h-4 w-4" />
-          {running ? "Analizando..." : "Ejecutar diagnóstico"}
+          <Play className="h-4 w-4" />
+          {running ? "Analizando equipo..." : "Ejecutar diagnóstico"}
         </button>
       </div>
 
-      {!hasRun ? (
+      {!snap ? (
         <div className="poma-panel p-10 text-center space-y-2">
-          <CheckCircle2 className="h-8 w-8 text-emerald-500/70 mx-auto" />
-          <p className="text-sm text-mist-200 font-medium">Listo para analizar bajo demanda</p>
+          <CheckCircle2 className="h-8 w-8 text-emerald-400 mx-auto" />
+          <div className="text-sm font-medium text-mist-200">Listo para analizar bajo demanda</div>
           <p className="text-xs text-mist-400">
-            Pulsa «Ejecutar diagnóstico» para inspeccionar el estado real de tu equipo en este instante.
+            Pulsa «Ejecutar diagnóstico» para inspeccionar el estado real de tu equipo y autorizar soluciones seguras.
           </p>
         </div>
       ) : (
         <div className="space-y-6">
-          {renderCategory(
-            "confirmed",
+          {renderGroup(
             "Problemas confirmados",
-            "Respaldados por métricas actuales",
-            AlertTriangle,
-            "bg-red-500/15 text-red-300 border border-red-500/30"
+            confirmed,
+            "bg-red-500/15 text-red-300 border border-red-500/30",
+            <AlertTriangle className="h-4 w-4 text-red-400" />
           )}
-          {renderCategory(
-            "possible",
+          {renderGroup(
             "Posibles problemas",
-            "Conviene vigilar según tu carga de trabajo",
-            Info,
-            "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+            possible,
+            "bg-amber-500/15 text-amber-300 border border-amber-500/30",
+            <AlertTriangle className="h-4 w-4 text-amber-400" />
           )}
-          {renderCategory(
-            "general",
+          {renderGroup(
             "Recomendaciones generales",
-            "Buenas prácticas de eficiencia",
-            CheckCircle2,
-            "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+            general,
+            "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
+            <Info className="h-4 w-4 text-emerald-400" />
           )}
         </div>
       )}

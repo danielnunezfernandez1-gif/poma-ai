@@ -1,7 +1,9 @@
 import {
+  Bell,
   CheckCircle2,
   Download,
   ExternalLink,
+  Play,
   RefreshCw,
   Shield,
   Trash2,
@@ -23,6 +25,8 @@ export function SettingsView() {
     selectModel,
     refreshDiscovery,
     discovering,
+    startingOllama,
+    startOllama,
     monitoringIntervalMs,
     setMonitoringIntervalMs,
     pushToast,
@@ -33,16 +37,42 @@ export function SettingsView() {
   const [permissions, setPermissions] = useState<ToolPermission[]>([]);
   const [wipeConfirm, setWipeConfirm] = useState(false);
 
+  // v0.2.0 background monitoring, autostart, and alert thresholds
+  const [autostart, setAutostart] = useState(false);
+  const [bgMonitoring, setBgMonitoring] = useState(false);
+  const [bgIntervalMs, setBgIntervalMs] = useState(15000);
+  const [minimizeToTray, setMinimizeToTray] = useState(false);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [cpuUsageThr, setCpuUsageThr] = useState("90");
+  const [cpuTempThr, setCpuTempThr] = useState("85");
+  const [ramUsageThr, setRamUsageThr] = useState("90");
+  const [gpuUsageThr, setGpuUsageThr] = useState("95");
+  const [gpuVramThr, setGpuVramThr] = useState("90");
+  const [gpuTempThr, setGpuTempThr] = useState("85");
+
   const loadConfig = useCallback(async () => {
     if (!nativeReady) return;
     try {
-      const [providers, perms] = await Promise.all([
+      const [providers, perms, settings, autoEnabled] = await Promise.all([
         api.listProviders(),
         api.listToolPermissions(),
+        api.getSettings(),
+        api.getAutostartEnabled().catch(() => false),
       ]);
       const ollama = providers.find((p) => p.id === "ollama-local");
       if (ollama) setOllamaUrl(ollama.base_url);
       setPermissions(perms);
+      setAutostart(autoEnabled);
+      setBgMonitoring(settings.background_monitoring_enabled === "true");
+      setBgIntervalMs(Number(settings.background_interval_ms || "15000"));
+      setMinimizeToTray(settings.minimize_to_tray === "true");
+      setNotificationsEnabled(settings.alert_notifications_enabled !== "false");
+      setCpuUsageThr(settings.alert_cpu_usage_pct || "90");
+      setCpuTempThr(settings.alert_cpu_temp_c || "85");
+      setRamUsageThr(settings.alert_ram_usage_pct || "90");
+      setGpuUsageThr(settings.alert_gpu_usage_pct || "95");
+      setGpuVramThr(settings.alert_gpu_vram_pct || "90");
+      setGpuTempThr(settings.alert_gpu_temp_c || "85");
     } catch (err) {
       pushToast("error", formatShortError(err));
     }
@@ -51,6 +81,46 @@ export function SettingsView() {
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  const handleToggleAutostart = async (next: boolean) => {
+    try {
+      const state = await api.setAutostartEnabled(next);
+      setAutostart(state);
+      pushToast(
+        "success",
+        state
+          ? "Poma AI se iniciará automáticamente al encender el equipo (en segundo plano)."
+          : "Inicio automático desactivado."
+      );
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
+  const handleSaveSetting = async (key: string, value: string, label?: string) => {
+    try {
+      await api.setSetting(key, value);
+      if (label) pushToast("success", label);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
+  const handleSaveThresholds = async () => {
+    try {
+      await Promise.all([
+        api.setSetting("alert_cpu_usage_pct", cpuUsageThr),
+        api.setSetting("alert_cpu_temp_c", cpuTempThr),
+        api.setSetting("alert_ram_usage_pct", ramUsageThr),
+        api.setSetting("alert_gpu_usage_pct", gpuUsageThr),
+        api.setSetting("alert_gpu_vram_pct", gpuVramThr),
+        api.setSetting("alert_gpu_temp_c", gpuTempThr),
+      ]);
+      pushToast("success", "Umbrales de alerta guardados.");
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
 
   const handleSaveOllamaUrl = async () => {
     try {
@@ -142,6 +212,15 @@ export function SettingsView() {
             placeholder="http://localhost:11434"
             className="poma-input font-mono text-xs flex-1"
           />
+          <button
+            type="button"
+            disabled={!nativeReady || startingOllama}
+            onClick={() => void startOllama()}
+            className="poma-btn-secondary !text-xs shrink-0"
+          >
+            <Play className="h-3.5 w-3.5 text-emerald-400" />
+            {startingOllama ? "Iniciando..." : "Ejecutar Ollama"}
+          </button>
           <button
             type="button"
             disabled={!nativeReady || discovering}
@@ -278,6 +357,162 @@ export function SettingsView() {
               </select>
             </div>
           ))}
+        </div>
+      </section>
+
+      {/* Background monitoring, autostart & alerts */}
+      <section className="poma-panel p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <Bell className="h-4 w-4 text-emerald-400" />
+          <h3 className="text-sm font-semibold text-mist-100">
+            Segundo plano, inicio con el equipo y alertas
+          </h3>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
+            <div>
+              <div className="text-mist-100 font-medium">
+                Monitorización en segundo plano (bajo consumo)
+              </div>
+              <div className="text-2xs text-mist-400">
+                Revisa CPU, RAM y GPU periódicamente con consumo mínimo para lanzar alertas y automatizaciones.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={bgMonitoring}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setBgMonitoring(v);
+                void handleSaveSetting(
+                  "background_monitoring_enabled",
+                  String(v),
+                  v ? "Monitorización en segundo plano activada." : "Monitorización en segundo plano desactivada."
+                );
+              }}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
+            <div>
+              <div className="text-mist-100 font-medium">
+                Iniciar automáticamente al encender el ordenador
+              </div>
+              <div className="text-2xs text-mist-400">
+                Arranca Poma AI en la bandeja del sistema al iniciar sesión (sin permisos de administrador).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={autostart}
+              onChange={(e) => void handleToggleAutostart(e.target.checked)}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
+            <div>
+              <div className="text-mist-100 font-medium">
+                Mantener en la bandeja del sistema al cerrar la ventana
+              </div>
+              <div className="text-2xs text-mist-400">
+                Al pulsar la X, oculta la ventana en lugar de cerrar el proceso de vigilancia.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={minimizeToTray}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setMinimizeToTray(v);
+                void handleSaveSetting("minimize_to_tray", String(v));
+              }}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
+            <div>
+              <div className="text-mist-100 font-medium">Notificaciones directas al ordenador</div>
+              <div className="text-2xs text-mist-400">
+                Envía una notificación nativa del sistema cuando un componente supera el umbral configurado.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={notificationsEnabled}
+              onChange={(e) => {
+                const v = e.target.checked;
+                setNotificationsEnabled(v);
+                void handleSaveSetting("alert_notifications_enabled", String(v));
+              }}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div>
+              <div className="text-mist-200 font-medium">Frecuencia en segundo plano</div>
+              <div className="text-2xs text-mist-400">
+                Recomendado 15–30 segundos para consumo de CPU prácticamente nulo.
+              </div>
+            </div>
+            <select
+              value={bgIntervalMs}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setBgIntervalMs(v);
+                void handleSaveSetting("background_interval_ms", String(v));
+              }}
+              className="poma-input !w-auto !py-1.5 !text-xs"
+            >
+              <option value={10000}>Cada 10 segundos</option>
+              <option value={15000}>Cada 15 segundos (recomendado)</option>
+              <option value={30000}>Cada 30 segundos</option>
+              <option value={60000}>Cada 60 segundos</option>
+            </select>
+          </div>
+
+          <div className="pt-2 border-t border-emerald-500/10 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-mist-200 font-medium">Umbrales de alerta</span>
+              <button
+                type="button"
+                onClick={() => void handleSaveThresholds()}
+                className="poma-btn-secondary !py-1 !text-2xs"
+              >
+                Guardar umbrales
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+              <label className="space-y-1">
+                <span className="text-2xs text-mist-400">CPU uso (%)</span>
+                <input type="number" min={50} max={100} value={cpuUsageThr} onChange={(e) => setCpuUsageThr(e.target.value)} className="poma-input !py-1 !text-xs" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-2xs text-mist-400">CPU temp (°C)</span>
+                <input type="number" min={50} max={110} value={cpuTempThr} onChange={(e) => setCpuTempThr(e.target.value)} className="poma-input !py-1 !text-xs" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-2xs text-mist-400">RAM uso (%)</span>
+                <input type="number" min={50} max={100} value={ramUsageThr} onChange={(e) => setRamUsageThr(e.target.value)} className="poma-input !py-1 !text-xs" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-2xs text-mist-400">GPU uso (%)</span>
+                <input type="number" min={50} max={100} value={gpuUsageThr} onChange={(e) => setGpuUsageThr(e.target.value)} className="poma-input !py-1 !text-xs" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-2xs text-mist-400">GPU VRAM (%)</span>
+                <input type="number" min={50} max={100} value={gpuVramThr} onChange={(e) => setGpuVramThr(e.target.value)} className="poma-input !py-1 !text-xs" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-2xs text-mist-400">GPU temp (°C)</span>
+                <input type="number" min={50} max={110} value={gpuTempThr} onChange={(e) => setGpuTempThr(e.target.value)} className="poma-input !py-1 !text-xs" />
+              </label>
+            </div>
+          </div>
         </div>
       </section>
 

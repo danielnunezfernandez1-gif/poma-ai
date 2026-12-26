@@ -19,12 +19,23 @@ pub struct ProviderConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatProject {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub conversation_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationRecord {
     pub id: String,
     pub title: String,
     pub provider_id: String,
     pub model_id: String,
     pub system_prompt: String,
+    pub project_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub message_count: i64,
@@ -50,6 +61,19 @@ pub struct AuthorizedFolder {
     pub label: String,
     pub read_only: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderAccessRequestRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub reason: String,
+    pub requested_paths: Vec<String>,
+    pub approved_paths: Vec<String>,
+    pub denied_paths: Vec<String>,
+    pub status: String, // "pending" | "resolved"
+    pub created_at: String,
+    pub resolved_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +121,8 @@ pub struct AutomationDefinition {
     pub enabled: bool,
     pub status: String,
     pub created_at: String,
+    pub last_run_at: Option<String>,
+    pub last_result: Option<String>,
 }
 
 pub struct Database {
@@ -227,10 +253,39 @@ impl Database {
                     trigger_spec TEXT NOT NULL,
                     steps_json TEXT NOT NULL DEFAULT '[]',
                     enabled INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'draft_v02',
-                    created_at TEXT NOT NULL
-                );",
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    created_at TEXT NOT NULL,
+                    last_run_at TEXT,
+                    last_result TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_projects_updated ON chat_projects(updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS folder_access_requests (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    requested_paths_json TEXT NOT NULL,
+                    approved_paths_json TEXT NOT NULL DEFAULT '[]',
+                    denied_paths_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_folder_req_status ON folder_access_requests(status, created_at DESC);",
             )?;
+
+            // Idempotent v0.2.0 column upgrades for existing v0.1.0 databases
+            let _ = conn.execute("ALTER TABLE conversations ADD COLUMN project_id TEXT", []);
+            let _ = conn.execute("ALTER TABLE automation_definitions ADD COLUMN last_run_at TEXT", []);
+            let _ = conn.execute("ALTER TABLE automation_definitions ADD COLUMN last_result TEXT", []);
             Ok(())
         })
     }
@@ -251,6 +306,16 @@ impl Database {
                 ("last_selected_model", ""),
                 ("guardian_auth_ttl_secs", "120"),
                 ("theme_accent", "emerald"),
+                ("background_monitoring_enabled", "false"),
+                ("background_interval_ms", "15000"),
+                ("minimize_to_tray", "false"),
+                ("alert_notifications_enabled", "true"),
+                ("alert_cpu_usage_pct", "90"),
+                ("alert_cpu_temp_c", "85"),
+                ("alert_ram_usage_pct", "90"),
+                ("alert_gpu_usage_pct", "95"),
+                ("alert_gpu_vram_pct", "90"),
+                ("alert_gpu_temp_c", "85"),
             ];
             for (k, v) in default_settings {
                 conn.execute(
@@ -265,8 +330,8 @@ impl Database {
                 ("files.delete", "ask"),
                 ("files.move", "ask"),
                 ("optimizer.apply", "ask"),
-                ("system.process", "deny"),
-                ("automations.run", "deny"),
+                ("system.process", "ask"),
+                ("automations.run", "ask"),
             ];
             for (tool, mode) in default_tools {
                 conn.execute(
@@ -382,6 +447,84 @@ impl Database {
             .ok_or_else(|| PomaError::NotFound(format!("Provider {id}")))
     }
 
+    // --- Chat Projects (conversation folders) ---
+    pub fn create_project(&self, name: &str, description: &str) -> PomaResult<ChatProject> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(PomaError::Validation("El nombre del proyecto no puede estar vacío.".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_projects (id, name, description, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, clean, description.trim(), now, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(ChatProject {
+            id,
+            name: clean.to_string(),
+            description: description.trim().to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            conversation_count: 0,
+        })
+    }
+
+    pub fn list_projects(&self) -> PomaResult<Vec<ChatProject>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.name, p.description, p.created_at, p.updated_at, COUNT(c.id) AS conv_count
+                 FROM chat_projects p
+                 LEFT JOIN conversations c ON c.project_id = p.id
+                 GROUP BY p.id
+                 ORDER BY p.updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(ChatProject {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    conversation_count: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn rename_project(&self, id: &str, name: &str) -> PomaResult<()> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(PomaError::Validation("El nombre del proyecto no puede estar vacío.".into()));
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE chat_projects SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![clean, now, id],
+            )?;
+            if changed == 0 {
+                return Err(PomaError::NotFound(format!("Project {id}")));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_project(&self, id: &str) -> PomaResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET project_id = NULL WHERE project_id = ?1",
+                params![id],
+            )?;
+            conn.execute("DELETE FROM chat_projects WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
     // --- Conversations ---
     pub fn create_conversation(
         &self,
@@ -389,6 +532,17 @@ impl Database {
         provider_id: &str,
         model_id: &str,
         system_prompt: &str,
+    ) -> PomaResult<ConversationRecord> {
+        self.create_conversation_in_project(title, provider_id, model_id, system_prompt, None)
+    }
+
+    pub fn create_conversation_in_project(
+        &self,
+        title: &str,
+        provider_id: &str,
+        model_id: &str,
+        system_prompt: &str,
+        project_id: Option<&str>,
     ) -> PomaResult<ConversationRecord> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -399,9 +553,9 @@ impl Database {
         };
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO conversations (id, title, provider_id, model_id, system_prompt, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, clean_title, provider_id, model_id, system_prompt, now, now],
+                "INSERT INTO conversations (id, title, provider_id, model_id, system_prompt, project_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, clean_title, provider_id, model_id, system_prompt, project_id, now, now],
             )?;
             Ok(())
         })?;
@@ -411,6 +565,7 @@ impl Database {
             provider_id: provider_id.to_string(),
             model_id: model_id.to_string(),
             system_prompt: system_prompt.to_string(),
+            project_id: project_id.map(str::to_string),
             created_at: now.clone(),
             updated_at: now,
             message_count: 0,
@@ -420,7 +575,7 @@ impl Database {
     pub fn list_conversations(&self) -> PomaResult<Vec<ConversationRecord>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT c.id, c.title, c.provider_id, c.model_id, c.system_prompt,
+                "SELECT c.id, c.title, c.provider_id, c.model_id, c.system_prompt, c.project_id,
                         c.created_at, c.updated_at, COUNT(m.id) AS msg_count
                  FROM conversations c
                  LEFT JOIN messages m ON m.conversation_id = c.id
@@ -434,12 +589,57 @@ impl Database {
                     provider_id: row.get(2)?,
                     model_id: row.get(3)?,
                     system_prompt: row.get(4)?,
-                    created_at: row.get(5)?,
-                    updated_at: row.get(6)?,
-                    message_count: row.get(7)?,
+                    project_id: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    message_count: row.get(8)?,
                 })
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn get_conversation(&self, conversation_id: &str) -> PomaResult<Option<ConversationRecord>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT c.id, c.title, c.provider_id, c.model_id, c.system_prompt, c.project_id,
+                        c.created_at, c.updated_at, COUNT(m.id) AS msg_count
+                 FROM conversations c
+                 LEFT JOIN messages m ON m.conversation_id = c.id
+                 WHERE c.id = ?1
+                 GROUP BY c.id",
+                params![conversation_id],
+                |row| {
+                    Ok(ConversationRecord {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        provider_id: row.get(2)?,
+                        model_id: row.get(3)?,
+                        system_prompt: row.get(4)?,
+                        project_id: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        message_count: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn set_conversation_project(
+        &self,
+        conversation_id: &str,
+        project_id: Option<&str>,
+    ) -> PomaResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET project_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![project_id, now, conversation_id],
+            )?;
+            Ok(())
         })
     }
 
@@ -460,11 +660,15 @@ impl Database {
     }
 
     pub fn update_conversation_title(&self, conversation_id: &str, title: &str) -> PomaResult<()> {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return Err(PomaError::Validation("El nombre del chat no puede estar vacío.".into()));
+        }
         let now = Utc::now().to_rfc3339();
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                params![title.trim(), now, conversation_id],
+                params![clean, now, conversation_id],
             )?;
             Ok(())
         })
@@ -821,11 +1025,126 @@ impl Database {
         })
     }
 
-    // --- Automations (schema ready for v0.2) ---
+    // --- Folder Access Requests (AI -> Poma Guardian) ---
+    pub fn create_folder_access_request(
+        &self,
+        conversation_id: &str,
+        reason: &str,
+        requested_paths: &[String],
+    ) -> PomaResult<FolderAccessRequestRecord> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let req_json = serde_json::to_string(requested_paths)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO folder_access_requests
+                 (id, conversation_id, reason, requested_paths_json, approved_paths_json, denied_paths_json, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, '[]', '[]', 'pending', ?5)",
+                params![id, conversation_id, reason.trim(), req_json, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(FolderAccessRequestRecord {
+            id,
+            conversation_id: conversation_id.to_string(),
+            reason: reason.trim().to_string(),
+            requested_paths: requested_paths.to_vec(),
+            approved_paths: vec![],
+            denied_paths: vec![],
+            status: "pending".to_string(),
+            created_at: now,
+            resolved_at: None,
+        })
+    }
+
+    pub fn list_folder_access_requests(&self, only_pending: bool) -> PomaResult<Vec<FolderAccessRequestRecord>> {
+        self.with_conn(|conn| {
+            let sql = if only_pending {
+                "SELECT id, conversation_id, reason, requested_paths_json, approved_paths_json, denied_paths_json, status, created_at, resolved_at
+                 FROM folder_access_requests WHERE status = 'pending' ORDER BY created_at DESC"
+            } else {
+                "SELECT id, conversation_id, reason, requested_paths_json, approved_paths_json, denied_paths_json, status, created_at, resolved_at
+                 FROM folder_access_requests ORDER BY created_at DESC LIMIT 50"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| {
+                let req_s: String = row.get(3)?;
+                let app_s: String = row.get(4)?;
+                let den_s: String = row.get(5)?;
+                Ok(FolderAccessRequestRecord {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    reason: row.get(2)?,
+                    requested_paths: serde_json::from_str(&req_s).unwrap_or_default(),
+                    approved_paths: serde_json::from_str(&app_s).unwrap_or_default(),
+                    denied_paths: serde_json::from_str(&den_s).unwrap_or_default(),
+                    status: row.get(6)?,
+                    created_at: row.get(7)?,
+                    resolved_at: row.get(8)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn get_folder_access_request(&self, id: &str) -> PomaResult<Option<FolderAccessRequestRecord>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, conversation_id, reason, requested_paths_json, approved_paths_json, denied_paths_json, status, created_at, resolved_at
+                 FROM folder_access_requests WHERE id = ?1",
+                params![id],
+                |row| {
+                    let req_s: String = row.get(3)?;
+                    let app_s: String = row.get(4)?;
+                    let den_s: String = row.get(5)?;
+                    Ok(FolderAccessRequestRecord {
+                        id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        reason: row.get(2)?,
+                        requested_paths: serde_json::from_str(&req_s).unwrap_or_default(),
+                        approved_paths: serde_json::from_str(&app_s).unwrap_or_default(),
+                        denied_paths: serde_json::from_str(&den_s).unwrap_or_default(),
+                        status: row.get(6)?,
+                        created_at: row.get(7)?,
+                        resolved_at: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn resolve_folder_access_request(
+        &self,
+        id: &str,
+        approved_paths: &[String],
+        denied_paths: &[String],
+    ) -> PomaResult<FolderAccessRequestRecord> {
+        let now = Utc::now().to_rfc3339();
+        let app_json = serde_json::to_string(approved_paths)?;
+        let den_json = serde_json::to_string(denied_paths)?;
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE folder_access_requests
+                 SET approved_paths_json = ?1, denied_paths_json = ?2, status = 'resolved', resolved_at = ?3
+                 WHERE id = ?4",
+                params![app_json, den_json, now, id],
+            )?;
+            if changed == 0 {
+                return Err(PomaError::NotFound(format!("FolderAccessRequest {id}")));
+            }
+            Ok(())
+        })?;
+        self.get_folder_access_request(id)?
+            .ok_or_else(|| PomaError::NotFound(format!("FolderAccessRequest {id}")))
+    }
+
+    // --- Automations (v0.2.0 full engine) ---
     pub fn list_automations(&self) -> PomaResult<Vec<AutomationDefinition>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, description, trigger_spec, steps_json, enabled, status, created_at
+                "SELECT id, name, description, trigger_spec, steps_json, enabled, status, created_at, last_run_at, last_result
                  FROM automation_definitions ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -838,9 +1157,108 @@ impl Database {
                     enabled: row.get::<_, i64>(5)? != 0,
                     status: row.get(6)?,
                     created_at: row.get(7)?,
+                    last_run_at: row.get(8)?,
+                    last_result: row.get(9)?,
                 })
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn get_automation(&self, id: &str) -> PomaResult<Option<AutomationDefinition>> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, name, description, trigger_spec, steps_json, enabled, status, created_at, last_run_at, last_result
+                 FROM automation_definitions WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(AutomationDefinition {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        trigger_spec: row.get(3)?,
+                        steps_json: row.get(4)?,
+                        enabled: row.get::<_, i64>(5)? != 0,
+                        status: row.get(6)?,
+                        created_at: row.get(7)?,
+                        last_run_at: row.get(8)?,
+                        last_result: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn create_automation(
+        &self,
+        name: &str,
+        description: &str,
+        trigger_spec: &str,
+        steps_json: &str,
+        enabled: bool,
+    ) -> PomaResult<AutomationDefinition> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(PomaError::Validation("El nombre de la automatización no puede estar vacío.".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let status = if enabled { "active" } else { "paused" };
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO automation_definitions (id, name, description, trigger_spec, steps_json, enabled, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, clean, description.trim(), trigger_spec.trim(), steps_json, if enabled { 1 } else { 0 }, status, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(AutomationDefinition {
+            id,
+            name: clean.to_string(),
+            description: description.trim().to_string(),
+            trigger_spec: trigger_spec.trim().to_string(),
+            steps_json: steps_json.to_string(),
+            enabled,
+            status: status.to_string(),
+            created_at: now,
+            last_run_at: None,
+            last_result: None,
+        })
+    }
+
+    pub fn set_automation_enabled(&self, id: &str, enabled: bool) -> PomaResult<AutomationDefinition> {
+        let status = if enabled { "active" } else { "paused" };
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE automation_definitions SET enabled = ?1, status = ?2 WHERE id = ?3",
+                params![if enabled { 1 } else { 0 }, status, id],
+            )?;
+            if changed == 0 {
+                return Err(PomaError::NotFound(format!("Automation {id}")));
+            }
+            Ok(())
+        })?;
+        self.get_automation(id)?
+            .ok_or_else(|| PomaError::NotFound(format!("Automation {id}")))
+    }
+
+    pub fn record_automation_run(&self, id: &str, status: &str, result_summary: &str) -> PomaResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE automation_definitions SET last_run_at = ?1, last_result = ?2, status = ?3 WHERE id = ?4",
+                params![now, result_summary, status, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_automation(&self, id: &str) -> PomaResult<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM automation_definitions WHERE id = ?1", params![id])?;
+            Ok(())
         })
     }
 
@@ -854,10 +1272,13 @@ impl Database {
         let payload = serde_json::json!({
             "exported_at": Utc::now().to_rfc3339(),
             "app": "Poma AI",
-            "version": "0.1.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "settings": self.get_all_settings()?,
             "providers": self.list_providers()?,
+            "projects": self.list_projects()?,
             "authorized_folders": self.list_authorized_folders()?,
+            "folder_access_requests": self.list_folder_access_requests(false)?,
+            "automations": self.list_automations()?,
             "tool_permissions": self.list_tool_permissions()?,
             "conversations": conversations,
             "messages_by_conversation": messages_map,

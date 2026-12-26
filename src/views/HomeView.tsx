@@ -2,9 +2,9 @@ import {
   Activity,
   ArrowRight,
   Cpu,
-  FolderLock,
   HardDrive,
   MessageSquare,
+  Play,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -25,6 +25,8 @@ export function HomeView() {
     models,
     selectedModel,
     discovering,
+    startingOllama,
+    startOllama,
     refreshDiscovery,
     setActiveSection,
   } = useApp();
@@ -54,19 +56,29 @@ export function HomeView() {
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             <span className="text-xs font-medium uppercase tracking-wider text-emerald-300">
-              Poma AI v{overview?.version ?? "0.1.0"} · Núcleo activo
+              Poma AI v{overview?.version ?? "0.2.0"} · Núcleo activo
             </span>
           </div>
           <h2 className="text-xl font-semibold tracking-tight text-mist-100">
             Tu centro de control inteligente, ligero y bajo tu permiso
           </h2>
           <p className="text-sm text-mist-300 max-w-2xl">
-            Ejecución local independiente, monitorización bajo demanda y protección obligatoria mediante
-            Poma Guardian antes de modificar cualquier archivo del equipo.
+            Ejecución local independiente, monitorización inteligente con alertas, automatizaciones y protección obligatoria mediante Poma Guardian.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {!ollamaStatus?.reachable && (
+            <button
+              type="button"
+              onClick={() => void startOllama()}
+              disabled={startingOllama || !nativeReady}
+              className="poma-btn-secondary"
+            >
+              <Play className="h-4 w-4 text-emerald-400" />
+              {startingOllama ? "Iniciando Ollama..." : "Ejecutar Ollama"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void refreshDiscovery(false)}
@@ -241,38 +253,38 @@ export function HomeView() {
             },
             {
               id: "files" as const,
-              icon: FolderLock,
-              title: "Poma Files",
+              icon: ShieldCheck,
+              title: "Poma Guardian",
               status: "Operativo",
-              desc: "Carpetas autorizadas, búsqueda, diff previo y backups SHA-256.",
+              desc: "Solicitudes de acceso del modelo, carpetas autorizadas, diff previo y backups SHA-256.",
             },
             {
               id: "system" as const,
               icon: Activity,
               title: "Poma System",
               status: "Operativo",
-              desc: "CPU, RAM, GPU NVIDIA opcional, discos, procesos e inicio.",
+              desc: "Gráficas desplegables de CPU, RAM, GPU/VRAM, temperatura y alertas en vivo.",
             },
             {
               id: "optimizer" as const,
               icon: Sparkles,
               title: "Poma Optimizer",
               status: "Operativo",
-              desc: "Diagnóstico con evidencia sin aplicar cambios automáticos.",
+              desc: "Diagnóstico con evidencia y soluciones seguras autorizadas.",
             },
             {
               id: "history" as const,
               icon: ShieldCheck,
-              title: "Poma Guardian",
+              title: "Historial y Auditoría",
               status: "Operativo",
-              desc: "Permisos por herramienta, auditoría y restauración verificada.",
+              desc: "Registro completo de Poma Guardian y restauración verificada.",
             },
             {
               id: "automations" as const,
               icon: Workflow,
               title: "Automatizaciones",
-              status: "Base v0.2",
-              desc: "Interfaces y esquema listos; ejecución planificada para v0.2.0.",
+              status: "Operativo",
+              desc: "Flujos locales manuales, periódicos y por umbral de rendimiento.",
             },
           ].map(({ id, icon: Icon, title, status, desc }) => (
             <button

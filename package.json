@@ -1,7 +1,7 @@
 {
   "name": "poma-ai",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Poma AI — Lightweight desktop AI assistant and intelligent PC control center",
   "type": "module",
   "scripts": {

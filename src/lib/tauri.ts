@@ -6,17 +6,24 @@ import type {
   AuditLogEntry,
   AuthorizedFolder,
   AutomationCapabilityInfo,
+  AutomationDefinition,
+  AutomationRunResult,
+  AutomationStep,
   BackupRecord,
+  ChatProject,
   ChatStreamChunk,
   ConversationRecord,
   DiscoveryResponse,
   FileEntry,
   FileReadResult,
+  FolderAccessRequestRecord,
   MessageRecord,
   OptimizationFinding,
+  OptimizerFixResult,
   PendingAuthorization,
   ProjectAnalysis,
   ProviderConfig,
+  SystemAlert,
   SystemSnapshot,
   ToolPermission,
   UpdateCheckResult,
@@ -49,10 +56,32 @@ export const api = {
   discoverProvidersAndModels: () => call<DiscoveryResponse>("discover_providers_and_models"),
   selectDefaultModel: (providerId: string, modelId: string) =>
     call<void>("select_default_model", { providerId, modelId }),
+  startOllamaService: () => call<string>("start_ollama_service"),
+
+  // Chat projects & conversations
+  listProjects: () => call<ChatProject[]>("list_projects"),
+  createProject: (name: string, description?: string) =>
+    call<ChatProject>("create_project", { name, description: description ?? null }),
+  renameProject: (id: string, name: string) => call<void>("rename_project", { id, name }),
+  deleteProject: (id: string) => call<void>("delete_project", { id }),
 
   listConversations: () => call<ConversationRecord[]>("list_conversations"),
-  createConversation: (title: string | null, providerId: string, modelId: string) =>
-    call<ConversationRecord>("create_conversation", { title, providerId, modelId }),
+  createConversation: (
+    title: string | null,
+    providerId: string,
+    modelId: string,
+    projectId?: string | null
+  ) =>
+    call<ConversationRecord>("create_conversation", {
+      title,
+      providerId,
+      modelId,
+      projectId: projectId ?? null,
+    }),
+  renameConversation: (conversationId: string, title: string) =>
+    call<void>("rename_conversation", { conversationId, title }),
+  moveConversationToProject: (conversationId: string, projectId: string | null) =>
+    call<void>("move_conversation_to_project", { conversationId, projectId }),
   getMessages: (conversationId: string) =>
     call<MessageRecord[]>("get_messages", { conversationId }),
   switchConversationModel: (conversationId: string, providerId: string, modelId: string) =>
@@ -74,6 +103,20 @@ export const api = {
       providerId,
       modelId,
       regenerate,
+    }),
+
+  // Poma Guardian folder access requests & files
+  listFolderAccessRequests: (onlyPending = false) =>
+    call<FolderAccessRequestRecord[]>("list_folder_access_requests", { onlyPending }),
+  resolveFolderAccessRequest: (
+    requestId: string,
+    approvedPaths: string[],
+    readOnly = true
+  ) =>
+    call<FolderAccessRequestRecord>("resolve_folder_access_request", {
+      requestId,
+      approvedPaths,
+      readOnly,
     }),
 
   listAuthorizedFolders: () => call<AuthorizedFolder[]>("list_authorized_folders"),
@@ -105,12 +148,40 @@ export const api = {
   listBackups: (limit = 100) => call<BackupRecord[]>("list_backups", { limit }),
   restoreBackup: (backupId: string) => call<BackupRecord>("restore_backup", { backupId }),
 
+  // Poma System, Alerts, Optimizer & Autostart
   getSystemSnapshot: (includeProcesses = true, includeSoftware = false) =>
     call<SystemSnapshot>("get_system_snapshot", { includeProcesses, includeSoftware }),
+  evaluateSystemAlerts: () => call<SystemAlert[]>("evaluate_system_alerts"),
   runOptimizerAnalysis: () =>
     call<[SystemSnapshot, OptimizationFinding[]]>("run_optimizer_analysis"),
+  requestOptimizerFix: (actionId: string, target?: string | null) =>
+    call<PendingAuthorization>("request_optimizer_fix", { actionId, target: target ?? null }),
+  executeOptimizerFix: (authId: string, actionId: string, target?: string | null) =>
+    call<OptimizerFixResult>("execute_optimizer_fix", { authId, actionId, target: target ?? null }),
 
+  getAutostartEnabled: () => call<boolean>("get_autostart_enabled"),
+  setAutostartEnabled: (enabled: boolean) => call<boolean>("set_autostart_enabled", { enabled }),
+
+  // Poma Automations v0.2.0
   getAutomationsOverview: () => call<AutomationCapabilityInfo>("get_automations_overview"),
+  createAutomation: (
+    name: string,
+    description: string,
+    triggerSpec: string,
+    steps: AutomationStep[],
+    enabled: boolean
+  ) =>
+    call<AutomationDefinition>("create_automation", {
+      name,
+      description,
+      triggerSpec,
+      steps,
+      enabled,
+    }),
+  toggleAutomation: (id: string, enabled: boolean) =>
+    call<AutomationDefinition>("toggle_automation", { id, enabled }),
+  deleteAutomation: (id: string) => call<void>("delete_automation", { id }),
+  runAutomationNow: (id: string) => call<AutomationRunResult>("run_automation_now", { id }),
 
   openExternalUrl: async (url: string) => {
     if (isTauriRuntime()) {
@@ -120,19 +191,34 @@ export const api = {
     }
   },
 
+  // Events
   onChatChunk: (cb: (chunk: ChatStreamChunk) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<ChatStreamChunk>("poma://chat-chunk", (e) => cb(e.payload));
   },
-
   onChatError: (cb: (payload: { conversation_id: string; error: string }) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen("poma://chat-error", (e) => cb(e.payload as { conversation_id: string; error: string }));
   },
-
   onChatCancelled: (cb: (payload: { conversation_id: string }) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen("poma://chat-cancelled", (e) => cb(e.payload as { conversation_id: string }));
+  },
+  onSystemAlerts: (cb: (alerts: SystemAlert[]) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<SystemAlert[]>("poma://system-alerts", (e) => cb(e.payload));
+  },
+  onFolderAccessRequest: (cb: (req: FolderAccessRequestRecord) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<FolderAccessRequestRecord>("poma://folder-access-request", (e) => cb(e.payload));
+  },
+  onFolderAccessResolved: (cb: (req: FolderAccessRequestRecord) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<FolderAccessRequestRecord>("poma://folder-access-resolved", (e) => cb(e.payload));
+  },
+  onAutomationRan: (cb: (res: AutomationRunResult) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<AutomationRunResult>("poma://automation-ran", (e) => cb(e.payload));
   },
 
   // Version & In-App Auto-Updater

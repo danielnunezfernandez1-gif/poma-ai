@@ -587,7 +587,7 @@ mod tests {
     fn test_tauri_conf_updater_points_to_public_updates_repo() {
         let raw = include_str!("../../tauri.conf.json");
         let conf: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
-        assert_eq!(conf["version"], "0.1.0");
+        assert_eq!(conf["version"], "0.2.0");
         assert_eq!(conf["bundle"]["createUpdaterArtifacts"], true);
         assert_eq!(conf["plugins"]["updater"]["windows"]["installMode"], "passive");
         let endpoints = conf["plugins"]["updater"]["endpoints"]

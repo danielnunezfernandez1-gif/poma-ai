@@ -88,22 +88,44 @@ export interface DiscoveryResponse {
   external_adapters: ExternalProviderDescriptor[];
 }
 
+export interface ChatProject {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  conversation_count: number;
+}
+
 export interface ConversationRecord {
   id: string;
   title: string;
   provider_id: string;
   model_id: string;
   system_prompt: string;
+  project_id: string | null;
   created_at: string;
   updated_at: string;
   message_count: number;
+}
+
+export interface FolderAccessRequestRecord {
+  id: string;
+  conversation_id: string;
+  reason: string;
+  requested_paths: string[];
+  approved_paths: string[];
+  denied_paths: string[];
+  status: "pending" | "resolved";
+  created_at: string;
+  resolved_at: string | null;
 }
 
 export interface MessageRecord {
   id: string;
   conversation_id: string;
   role: "user" | "assistant" | "system";
-  kind: "response" | "plan" | "proposal" | "execution" | "error";
+  kind: "response" | "plan" | "proposal" | "action_proposal" | "execution" | "error";
   content: string;
   model_id: string | null;
   eval_count: number | null;
@@ -219,6 +241,7 @@ export interface GpuMetrics {
   usage_percent: number | null;
   vram_used_bytes: number | null;
   vram_total_bytes: number | null;
+  vram_usage_percent: number | null;
   temperature_c: number | null;
   power_watts: number | null;
   clock_mhz: number | null;
@@ -233,6 +256,18 @@ export interface MemoryMetrics {
   swap_used_bytes: number;
   swap_total_bytes: number;
   usage_percent: number;
+  temperature_c: number | null;
+}
+
+export interface SystemAlert {
+  component: "cpu" | "ram" | "gpu";
+  metric: "usage" | "temperature" | "vram";
+  value: number;
+  threshold: number;
+  severity: "warning" | "critical";
+  title: string;
+  message: string;
+  timestamp: string;
 }
 
 export interface DiskMetrics {
@@ -276,6 +311,20 @@ export interface SystemSnapshot {
   software: SoftwareSummary;
 }
 
+export interface OptimizerFixAction {
+  action_id: string;
+  label: string;
+  target: string | null;
+  description: string;
+}
+
+export interface OptimizerFixResult {
+  action_id: string;
+  summary: string;
+  freed_bytes: number;
+  items_affected: number;
+}
+
 export interface OptimizationFinding {
   id: string;
   category: "confirmed" | "possible" | "general";
@@ -288,21 +337,42 @@ export interface OptimizationFinding {
   risks: string;
   reversible: boolean;
   requires_authorization: boolean;
+  fix_action: OptimizerFixAction | null;
+}
+
+export interface AutomationStep {
+  action: "optimizer_scan" | "clean_temp_safe" | "notify" | "ai_prompt";
+  param: string;
+}
+
+export interface AutomationDefinition {
+  id: string;
+  name: string;
+  description: string;
+  trigger_spec: string;
+  steps_json: string;
+  enabled: boolean;
+  status: string;
+  created_at: string;
+  last_run_at: string | null;
+  last_result: string | null;
+}
+
+export interface AutomationRunResult {
+  automation_id: string;
+  name: string;
+  ok: boolean;
+  summary: string;
+  step_outputs: string[];
 }
 
 export interface AutomationCapabilityInfo {
   version_target: string;
   execution_enabled: boolean;
   supported_triggers: string[];
+  supported_actions: string[];
   security_requirement: string;
-  definitions: Array<{
-    id: string;
-    name: string;
-    description: string;
-    trigger_spec: string;
-    enabled: boolean;
-    status: string;
-  }>;
+  definitions: AutomationDefinition[];
 }
 
 export interface VersionInfo {

@@ -22,11 +22,22 @@ import type {
 import { useApp } from "../store/appStore";
 
 export function FilesView() {
-  const { nativeReady, pushToast, confirmWithGuardian, refreshOverview } = useApp();
+  const {
+    nativeReady,
+    pushToast,
+    confirmWithGuardian,
+    refreshOverview,
+    pendingFolderRequests,
+    refreshFolderRequests,
+    setActiveSection,
+  } = useApp();
   const [folders, setFolders] = useState<AuthorizedFolder[]>([]);
   const [newPath, setNewPath] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const [readOnly, setReadOnly] = useState(false);
+
+  const [selectedReqPaths, setSelectedReqPaths] = useState<Record<string, Record<string, boolean>>>({});
+  const [resolvingReqId, setResolvingReqId] = useState<string | null>(null);
 
   const [currentRoot, setCurrentRoot] = useState<AuthorizedFolder | null>(null);
   const [currentDir, setCurrentDir] = useState<string>("");
@@ -36,6 +47,38 @@ export function FilesView() {
   const [editorText, setEditorText] = useState("");
   const [newFileName, setNewFileName] = useState("");
   const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null);
+
+  const toggleReqPath = (reqId: string, path: string) => {
+    setSelectedReqPaths((prev) => {
+      const current = prev[reqId] ?? {};
+      const nextVal = current[path] === undefined ? false : !current[path];
+      return { ...prev, [reqId]: { ...current, [path]: nextVal } };
+    });
+  };
+
+  const isReqPathChecked = (reqId: string, path: string) => {
+    const current = selectedReqPaths[reqId];
+    if (!current || current[path] === undefined) return true; // checked by default for quick review
+    return current[path];
+  };
+
+  const handleResolveFolderReq = async (reqId: string, approvedPaths: string[]) => {
+    setResolvingReqId(reqId);
+    try {
+      await api.resolveFolderAccessRequest(reqId, approvedPaths, false);
+      await Promise.all([loadFolders(), refreshFolderRequests(), refreshOverview()]);
+      pushToast(
+        approvedPaths.length > 0 ? "success" : "info",
+        approvedPaths.length > 0
+          ? `Autorizadas ${approvedPaths.length} carpeta(s). El modelo está continuando en el Chat.`
+          : "Acceso denegado. Se ha informado al modelo en el Chat."
+      );
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    } finally {
+      setResolvingReqId(null);
+    }
+  };
 
   const loadFolders = useCallback(async () => {
     if (!nativeReady) return;
@@ -202,13 +245,97 @@ export function FilesView() {
 
   return (
     <div className="space-y-4 max-w-[1400px] mx-auto">
+      {/* Pending AI folder access requests */}
+      {pendingFolderRequests.length > 0 && (
+        <section className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 text-amber-400" />
+              <h2 className="text-sm font-semibold text-amber-200">
+                Solicitudes de acceso del modelo ({pendingFolderRequests.length})
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveSection("chat")}
+              className="text-xs text-emerald-400 hover:text-emerald-300"
+            >
+              Volver al Chat →
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {pendingFolderRequests.map((req) => {
+              const checkedList = req.requested_paths.filter((p) => isReqPathChecked(req.id, p));
+              const busy = resolvingReqId === req.id;
+              return (
+                <div
+                  key={req.id}
+                  className="rounded-lg border border-amber-500/25 bg-obsidian-950/85 p-3.5 space-y-3"
+                >
+                  <div>
+                    <div className="text-xs font-medium text-mist-100">Motivo del modelo:</div>
+                    <p className="text-xs text-mist-300 mt-0.5">{req.reason}</p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {req.requested_paths.map((path) => (
+                      <label
+                        key={path}
+                        className="flex items-center gap-2.5 rounded-lg border border-emerald-500/10 bg-obsidian-900/80 px-3 py-2 text-xs text-mist-200 cursor-pointer hover:border-emerald-500/30"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isReqPathChecked(req.id, path)}
+                          onChange={() => toggleReqPath(req.id, path)}
+                          className="accent-emerald-500"
+                        />
+                        <Folder className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                        <span className="font-mono break-all">{path}</span>
+                      </label>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleResolveFolderReq(req.id, req.requested_paths)}
+                      className="poma-btn-primary !py-1.5 !text-xs"
+                    >
+                      {busy ? "Aplicando..." : "Autorizar todo"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || checkedList.length === 0}
+                      onClick={() => void handleResolveFolderReq(req.id, checkedList)}
+                      className="poma-btn-secondary !py-1.5 !text-xs"
+                    >
+                      Autorizar seleccionadas ({checkedList.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleResolveFolderReq(req.id, [])}
+                      className="poma-btn-danger !py-1.5 !text-xs"
+                    >
+                      No autorizar ninguna
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Authorize folder bar */}
       <div className="poma-panel p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-mist-100">Carpetas autorizadas</h2>
+            <h2 className="text-sm font-semibold text-mist-100">Carpetas autorizadas (Poma Guardian)</h2>
             <p className="text-2xs text-mist-400">
-              Ninguna operación ni modelo puede leer o escribir fuera de estas rutas exactas.
+              El modelo de IA recibe contexto real de estas carpetas y nunca puede leer o escribir fuera de ellas sin tu aprobación.
             </p>
           </div>
           <span className="poma-badge bg-forest-900 text-emerald-300 border border-emerald-500/20">
