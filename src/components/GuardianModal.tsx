@@ -102,6 +102,19 @@ export function GuardianModal() {
             </div>
           )}
 
+          {auth.screenshot_base64 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-mist-300">Vista previa visual del navegador</div>
+              <div className="overflow-hidden rounded-lg border border-emerald-500/20 bg-obsidian-950">
+                <img
+                  src={`data:image/png;base64,${auth.screenshot_base64}`}
+                  alt="Vista previa de la acción en navegador"
+                  className="max-h-60 w-full object-contain"
+                />
+              </div>
+            </div>
+          )}
+
           {auth.diff_preview && auth.diff_preview.trim().length > 0 && (
             <div className="space-y-1.5">
               <div className="text-xs font-medium text-mist-300">Vista previa de cambios / archivos</div>

@@ -136,6 +136,78 @@ pub struct AutomationDefinition {
     pub last_result: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatActivityEvent {
+    pub id: String,
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+    pub turn_id: String,
+    pub kind: String, // "tool" | "web_search" | "web_fetch" | "browser_action" | "extension" | "guardian" | "process"
+    pub title: String,
+    pub detail: String,
+    pub target: Option<String>,
+    pub status: String, // "running" | "executed" | "pending" | "denied" | "error"
+    pub duration_ms: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VigilanceSample {
+    pub id: i64,
+    pub timestamp: String,
+    pub cpu_pct: f32,
+    pub cpu_temp: Option<f32>,
+    pub ram_pct: f32,
+    pub ram_temp: Option<f32>,
+    pub gpu_pct: Option<f32>,
+    pub gpu_vram_pct: Option<f32>,
+    pub gpu_temp: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VigilanceSpike {
+    pub id: String,
+    pub timestamp: String,
+    pub component: String,
+    pub metric: String,
+    pub peak_value: f32,
+    pub baseline_value: f32,
+    pub severity: String,
+    pub top_processes_json: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedBrowserProfile {
+    pub id: String,
+    pub browser_kind: String, // "chrome" | "edge" | "brave" | "vivaldi" | "opera" | "firefox" | "managed"
+    pub browser_name: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub profile_path: String,
+    pub is_managed: bool,
+    pub can_read: bool,
+    pub can_interact: bool,
+    pub can_extensions: bool,
+    pub can_optimize: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserAccessRequestRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub browser_kind: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub profile_path: String,
+    pub requested_scopes: Vec<String>,
+    pub reason: String,
+    pub status: String, // "pending" | "approved" | "denied"
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
     pub path: PathBuf,
@@ -300,7 +372,86 @@ impl Database {
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(project_id) REFERENCES chat_projects(id) ON DELETE CASCADE
                 );
-                CREATE INDEX IF NOT EXISTS idx_project_folders_project ON project_folders(project_id, updated_at DESC);",
+                CREATE INDEX IF NOT EXISTS idx_project_folders_project ON project_folders(project_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS chat_activity_events (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    message_id TEXT,
+                    turn_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    target TEXT,
+                    status TEXT NOT NULL DEFAULT 'executed',
+                    duration_ms INTEGER,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_chat_activity_conv ON chat_activity_events(conversation_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_chat_activity_created ON chat_activity_events(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS vigilance_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    cpu_pct REAL NOT NULL,
+                    cpu_temp REAL,
+                    ram_pct REAL NOT NULL,
+                    ram_temp REAL,
+                    gpu_pct REAL,
+                    gpu_vram_pct REAL,
+                    gpu_temp REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vigilance_samples_ts ON vigilance_samples(timestamp DESC);
+
+                CREATE TABLE IF NOT EXISTS vigilance_spikes (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    component TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    peak_value REAL NOT NULL,
+                    baseline_value REAL NOT NULL,
+                    severity TEXT NOT NULL,
+                    top_processes_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vigilance_spikes_ts ON vigilance_spikes(timestamp DESC);
+
+                CREATE TABLE IF NOT EXISTS authorized_browser_profiles (
+                    id TEXT PRIMARY KEY,
+                    browser_kind TEXT NOT NULL,
+                    browser_name TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    profile_name TEXT NOT NULL,
+                    profile_path TEXT NOT NULL UNIQUE,
+                    is_managed INTEGER NOT NULL DEFAULT 0,
+                    can_read INTEGER NOT NULL DEFAULT 1,
+                    can_interact INTEGER NOT NULL DEFAULT 0,
+                    can_extensions INTEGER NOT NULL DEFAULT 0,
+                    can_optimize INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS browser_access_requests (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    browser_kind TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    profile_name TEXT NOT NULL,
+                    profile_path TEXT NOT NULL,
+                    requested_scopes_json TEXT NOT NULL DEFAULT '[]',
+                    reason TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_browser_req_status ON browser_access_requests(status, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS ollama_catalog_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
             )?;
 
             // Idempotent column upgrades for existing databases
@@ -371,6 +522,7 @@ impl Database {
                 ("background_monitoring_enabled", "false"),
                 ("background_interval_ms", "15000"),
                 ("minimize_to_tray", "false"),
+                ("close_all_processes_on_exit", "false"),
                 ("alert_notifications_enabled", "true"),
                 ("vigilance_sound_mode", "default"),
                 ("vigilance_sound_path", ""),
@@ -397,6 +549,12 @@ impl Database {
                 ("optimizer.apply", "ask"),
                 ("system.process", "ask"),
                 ("automations.run", "ask"),
+                ("web.search", "ask"),
+                ("web.fetch", "ask"),
+                ("browser.navigate", "ask"),
+                ("browser.interact", "ask"),
+                ("browser.extensions", "ask"),
+                ("browser.optimize", "ask"),
             ];
             for (tool, mode) in default_tools {
                 conn.execute(
@@ -1489,6 +1647,482 @@ impl Database {
         })
     }
 
+    // --- Chat Activity Events (v0.5.0) ---
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_chat_activity(
+        &self,
+        conversation_id: &str,
+        message_id: Option<&str>,
+        turn_id: &str,
+        kind: &str,
+        title: &str,
+        detail: &str,
+        target: Option<&str>,
+        status: &str,
+        duration_ms: Option<i64>,
+    ) -> PomaResult<ChatActivityEvent> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_activity_events
+                 (id, conversation_id, message_id, turn_id, kind, title, detail, target, status, duration_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, conversation_id, message_id, turn_id, kind, title, detail, target, status, duration_ms, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(ChatActivityEvent {
+            id,
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.map(str::to_string),
+            turn_id: turn_id.to_string(),
+            kind: kind.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            target: target.map(str::to_string),
+            status: status.to_string(),
+            duration_ms,
+            created_at: now,
+        })
+    }
+
+    pub fn list_chat_activity(&self, conversation_id: &str, limit: i64) -> PomaResult<Vec<ChatActivityEvent>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, message_id, turn_id, kind, title, detail, target, status, duration_ms, created_at
+                 FROM chat_activity_events
+                 WHERE conversation_id = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![conversation_id, limit.clamp(1, 500)], |row| {
+                Ok(ChatActivityEvent {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    turn_id: row.get(3)?,
+                    kind: row.get(4)?,
+                    title: row.get(5)?,
+                    detail: row.get(6)?,
+                    target: row.get(7)?,
+                    status: row.get(8)?,
+                    duration_ms: row.get(9)?,
+                    created_at: row.get(10)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn list_recent_chat_activity(&self, limit: i64) -> PomaResult<Vec<ChatActivityEvent>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, conversation_id, message_id, turn_id, kind, title, detail, target, status, duration_ms, created_at
+                 FROM chat_activity_events
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit.clamp(1, 500)], |row| {
+                Ok(ChatActivityEvent {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    message_id: row.get(2)?,
+                    turn_id: row.get(3)?,
+                    kind: row.get(4)?,
+                    title: row.get(5)?,
+                    detail: row.get(6)?,
+                    target: row.get(7)?,
+                    status: row.get(8)?,
+                    duration_ms: row.get(9)?,
+                    created_at: row.get(10)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    // --- Poma Vigilance Samples & Spikes (v0.5.0) ---
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_vigilance_sample(
+        &self,
+        timestamp: &str,
+        cpu_pct: f32,
+        cpu_temp: Option<f32>,
+        ram_pct: f32,
+        ram_temp: Option<f32>,
+        gpu_pct: Option<f32>,
+        gpu_vram_pct: Option<f32>,
+        gpu_temp: Option<f32>,
+    ) -> PomaResult<()> {
+        let cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO vigilance_samples
+                 (timestamp, cpu_pct, cpu_temp, ram_pct, ram_temp, gpu_pct, gpu_vram_pct, gpu_temp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![timestamp, cpu_pct, cpu_temp, ram_pct, ram_temp, gpu_pct, gpu_vram_pct, gpu_temp],
+            )?;
+            // Retention: 7 days or max 5000 samples
+            conn.execute("DELETE FROM vigilance_samples WHERE timestamp < ?1", params![cutoff])?;
+            conn.execute(
+                "DELETE FROM vigilance_samples WHERE id NOT IN (
+                    SELECT id FROM vigilance_samples ORDER BY id DESC LIMIT 5000
+                )",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_vigilance_samples(&self, limit: i64) -> PomaResult<Vec<VigilanceSample>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, cpu_pct, cpu_temp, ram_pct, ram_temp, gpu_pct, gpu_vram_pct, gpu_temp
+                 FROM vigilance_samples
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit.clamp(1, 5000)], |row| {
+                Ok(VigilanceSample {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    cpu_pct: row.get(2)?,
+                    cpu_temp: row.get(3)?,
+                    ram_pct: row.get(4)?,
+                    ram_temp: row.get(5)?,
+                    gpu_pct: row.get(6)?,
+                    gpu_vram_pct: row.get(7)?,
+                    gpu_temp: row.get(8)?,
+                })
+            })?;
+            let mut items: Vec<VigilanceSample> = rows.collect::<Result<Vec<_>, _>>()?;
+            items.reverse();
+            Ok(items)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_vigilance_spike(
+        &self,
+        timestamp: &str,
+        component: &str,
+        metric: &str,
+        peak_value: f32,
+        baseline_value: f32,
+        severity: &str,
+        top_processes_json: &str,
+        summary: &str,
+    ) -> PomaResult<VigilanceSpike> {
+        let id = Uuid::new_v4().to_string();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO vigilance_spikes
+                 (id, timestamp, component, metric, peak_value, baseline_value, severity, top_processes_json, summary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, timestamp, component, metric, peak_value, baseline_value, severity, top_processes_json, summary],
+            )?;
+            conn.execute(
+                "DELETE FROM vigilance_spikes WHERE id NOT IN (
+                    SELECT id FROM vigilance_spikes ORDER BY timestamp DESC LIMIT 500
+                )",
+                [],
+            )?;
+            Ok(())
+        })?;
+        Ok(VigilanceSpike {
+            id,
+            timestamp: timestamp.to_string(),
+            component: component.to_string(),
+            metric: metric.to_string(),
+            peak_value,
+            baseline_value,
+            severity: severity.to_string(),
+            top_processes_json: top_processes_json.to_string(),
+            summary: summary.to_string(),
+        })
+    }
+
+    pub fn list_vigilance_spikes(&self, limit: i64) -> PomaResult<Vec<VigilanceSpike>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, component, metric, peak_value, baseline_value, severity, top_processes_json, summary
+                 FROM vigilance_spikes
+                 ORDER BY timestamp DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit.clamp(1, 500)], |row| {
+                Ok(VigilanceSpike {
+                    id: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    component: row.get(2)?,
+                    metric: row.get(3)?,
+                    peak_value: row.get(4)?,
+                    baseline_value: row.get(5)?,
+                    severity: row.get(6)?,
+                    top_processes_json: row.get(7)?,
+                    summary: row.get(8)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn clear_vigilance_history(&self) -> PomaResult<()> {
+        self.with_conn(|conn| {
+            conn.execute_batch("DELETE FROM vigilance_samples; DELETE FROM vigilance_spikes;")?;
+            Ok(())
+        })
+    }
+
+    // --- Authorized Browser Profiles & Access Requests (v0.5.0) ---
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_authorized_browser_profile(
+        &self,
+        browser_kind: &str,
+        browser_name: &str,
+        profile_id: &str,
+        profile_name: &str,
+        profile_path: &str,
+        is_managed: bool,
+        can_read: bool,
+        can_interact: bool,
+        can_extensions: bool,
+        can_optimize: bool,
+    ) -> PomaResult<AuthorizedBrowserProfile> {
+        let now = Utc::now().to_rfc3339();
+        let existing_id: Option<String> = self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id FROM authorized_browser_profiles WHERE profile_path = ?1",
+                params![profile_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })?;
+        let id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO authorized_browser_profiles
+                 (id, browser_kind, browser_name, profile_id, profile_name, profile_path, is_managed, can_read, can_interact, can_extensions, can_optimize, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(profile_path) DO UPDATE SET
+                   browser_kind = excluded.browser_kind,
+                   browser_name = excluded.browser_name,
+                   profile_id = excluded.profile_id,
+                   profile_name = excluded.profile_name,
+                   is_managed = excluded.is_managed,
+                   can_read = excluded.can_read,
+                   can_interact = excluded.can_interact,
+                   can_extensions = excluded.can_extensions,
+                   can_optimize = excluded.can_optimize",
+                params![
+                    id,
+                    browser_kind,
+                    browser_name,
+                    profile_id,
+                    profile_name,
+                    profile_path,
+                    if is_managed { 1 } else { 0 },
+                    if can_read { 1 } else { 0 },
+                    if can_interact { 1 } else { 0 },
+                    if can_extensions { 1 } else { 0 },
+                    if can_optimize { 1 } else { 0 },
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(AuthorizedBrowserProfile {
+            id,
+            browser_kind: browser_kind.to_string(),
+            browser_name: browser_name.to_string(),
+            profile_id: profile_id.to_string(),
+            profile_name: profile_name.to_string(),
+            profile_path: profile_path.to_string(),
+            is_managed,
+            can_read,
+            can_interact,
+            can_extensions,
+            can_optimize,
+            created_at: now,
+        })
+    }
+
+    pub fn list_authorized_browser_profiles(&self) -> PomaResult<Vec<AuthorizedBrowserProfile>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, browser_kind, browser_name, profile_id, profile_name, profile_path, is_managed, can_read, can_interact, can_extensions, can_optimize, created_at
+                 FROM authorized_browser_profiles ORDER BY is_managed DESC, browser_name ASC, profile_name ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(AuthorizedBrowserProfile {
+                    id: row.get(0)?,
+                    browser_kind: row.get(1)?,
+                    browser_name: row.get(2)?,
+                    profile_id: row.get(3)?,
+                    profile_name: row.get(4)?,
+                    profile_path: row.get(5)?,
+                    is_managed: row.get::<_, i64>(6)? != 0,
+                    can_read: row.get::<_, i64>(7)? != 0,
+                    can_interact: row.get::<_, i64>(8)? != 0,
+                    can_extensions: row.get::<_, i64>(9)? != 0,
+                    can_optimize: row.get::<_, i64>(10)? != 0,
+                    created_at: row.get(11)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn remove_authorized_browser_profile(&self, id: &str) -> PomaResult<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM authorized_browser_profiles WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_browser_access_request(
+        &self,
+        conversation_id: &str,
+        browser_kind: &str,
+        profile_id: &str,
+        profile_name: &str,
+        profile_path: &str,
+        requested_scopes: &[String],
+        reason: &str,
+    ) -> PomaResult<BrowserAccessRequestRecord> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let scopes_json = serde_json::to_string(requested_scopes)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO browser_access_requests
+                 (id, conversation_id, browser_kind, profile_id, profile_name, profile_path, requested_scopes_json, reason, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+                params![id, conversation_id, browser_kind, profile_id, profile_name, profile_path, scopes_json, reason, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(BrowserAccessRequestRecord {
+            id,
+            conversation_id: conversation_id.to_string(),
+            browser_kind: browser_kind.to_string(),
+            profile_id: profile_id.to_string(),
+            profile_name: profile_name.to_string(),
+            profile_path: profile_path.to_string(),
+            requested_scopes: requested_scopes.to_vec(),
+            reason: reason.to_string(),
+            status: "pending".to_string(),
+            created_at: now,
+            resolved_at: None,
+        })
+    }
+
+    pub fn list_browser_access_requests(&self, only_pending: bool) -> PomaResult<Vec<BrowserAccessRequestRecord>> {
+        self.with_conn(|conn| {
+            let sql = if only_pending {
+                "SELECT id, conversation_id, browser_kind, profile_id, profile_name, profile_path, requested_scopes_json, reason, status, created_at, resolved_at
+                 FROM browser_access_requests WHERE status = 'pending' ORDER BY created_at DESC"
+            } else {
+                "SELECT id, conversation_id, browser_kind, profile_id, profile_name, profile_path, requested_scopes_json, reason, status, created_at, resolved_at
+                 FROM browser_access_requests ORDER BY created_at DESC LIMIT 50"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| {
+                let s: String = row.get(6)?;
+                Ok(BrowserAccessRequestRecord {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    browser_kind: row.get(2)?,
+                    profile_id: row.get(3)?,
+                    profile_name: row.get(4)?,
+                    profile_path: row.get(5)?,
+                    requested_scopes: serde_json::from_str(&s).unwrap_or_default(),
+                    reason: row.get(7)?,
+                    status: row.get(8)?,
+                    created_at: row.get(9)?,
+                    resolved_at: row.get(10)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn resolve_browser_access_request(&self, id: &str, approved: bool) -> PomaResult<Option<BrowserAccessRequestRecord>> {
+        let now = Utc::now().to_rfc3339();
+        let status = if approved { "approved" } else { "denied" };
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE browser_access_requests SET status = ?1, resolved_at = ?2 WHERE id = ?3",
+                params![status, now, id],
+            )?;
+            Ok(())
+        })?;
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, conversation_id, browser_kind, profile_id, profile_name, profile_path, requested_scopes_json, reason, status, created_at, resolved_at
+                 FROM browser_access_requests WHERE id = ?1",
+                params![id],
+                |row| {
+                    let s: String = row.get(6)?;
+                    Ok(BrowserAccessRequestRecord {
+                        id: row.get(0)?,
+                        conversation_id: row.get(1)?,
+                        browser_kind: row.get(2)?,
+                        profile_id: row.get(3)?,
+                        profile_name: row.get(4)?,
+                        profile_path: row.get(5)?,
+                        requested_scopes: serde_json::from_str(&s).unwrap_or_default(),
+                        reason: row.get(7)?,
+                        status: row.get(8)?,
+                        created_at: row.get(9)?,
+                        resolved_at: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    // --- Ollama Online Catalog Cache ---
+    pub fn get_ollama_catalog_cache(&self, key: &str, max_age_secs: i64) -> PomaResult<Option<String>> {
+        self.with_conn(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT payload_json, updated_at FROM ollama_catalog_cache WHERE cache_key = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((payload, updated_at)) = row else {
+                return Ok(None);
+            };
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&updated_at) {
+                let age = Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_seconds();
+                if age <= max_age_secs {
+                    return Ok(Some(payload));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    pub fn set_ollama_catalog_cache(&self, key: &str, payload_json: &str) -> PomaResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO ollama_catalog_cache (cache_key, payload_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                params![key, payload_json, now],
+            )?;
+            Ok(())
+        })
+    }
+
     // --- Export & Wipe ---
     pub fn export_all_json(&self) -> PomaResult<String> {
         let conversations = self.list_conversations()?;
@@ -1505,10 +2139,14 @@ impl Database {
             "projects": self.list_projects()?,
             "authorized_folders": self.list_authorized_folders()?,
             "folder_access_requests": self.list_folder_access_requests(false)?,
+            "authorized_browser_profiles": self.list_authorized_browser_profiles()?,
+            "browser_access_requests": self.list_browser_access_requests(false)?,
             "automations": self.list_automations()?,
             "tool_permissions": self.list_tool_permissions()?,
             "conversations": conversations,
             "messages_by_conversation": messages_map,
+            "chat_activity_events": self.list_recent_chat_activity(500)?,
+            "vigilance_spikes": self.list_vigilance_spikes(200)?,
             "audit_log": self.list_audit_logs(500)?,
             "backups": self.list_backups(200)?,
         });
@@ -1518,11 +2156,18 @@ impl Database {
     pub fn wipe_all_data(&self) -> PomaResult<()> {
         self.with_conn(|conn| {
             conn.execute_batch(
-                "DELETE FROM messages;
+                "DELETE FROM chat_activity_events;
+                 DELETE FROM messages;
                  DELETE FROM conversations;
                  DELETE FROM audit_log;
                  DELETE FROM backups;
                  DELETE FROM authorized_folders;
+                 DELETE FROM folder_access_requests;
+                 DELETE FROM authorized_browser_profiles;
+                 DELETE FROM browser_access_requests;
+                 DELETE FROM vigilance_samples;
+                 DELETE FROM vigilance_spikes;
+                 DELETE FROM ollama_catalog_cache;
                  DELETE FROM automation_definitions;
                  DELETE FROM settings;
                  DELETE FROM tool_permissions;",

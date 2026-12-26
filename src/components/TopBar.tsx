@@ -5,15 +5,16 @@ import { ModelSelector } from "./ModelSelector";
 
 const TITLES: Record<NavSection, { title: string; subtitle: string }> = {
   home: { title: "Centro de control", subtitle: "Estado general de Poma AI y tu equipo" },
-  chat: { title: "Chat", subtitle: "Proyectos, carpetas, modelos independientes y Poma Guardian" },
-  files: { title: "Poma Guardian", subtitle: "Solicitudes de acceso del modelo, carpetas autorizadas y control seguro" },
+  chat: { title: "Chat", subtitle: "Proyectos, carpetas, modelos independientes y actividad por chat" },
+  files: { title: "Poma Guardian", subtitle: "Carpetas, navegadores, perfiles y permisos de seguridad" },
+  vigilance: { title: "Poma Vigilance", subtitle: "Detección de picos, patrones de uso/temperatura y diagnóstico" },
   system: { title: "Poma System", subtitle: "Monitorización real, gráficas desplegables y alertas térmicas" },
-  ollama: { title: "Proveedor local · Ollama", subtitle: "Servicio local, catálogo de modelos, recomendador por hardware y descargas" },
+  ollama: { title: "Modelos", subtitle: "Servicio Ollama, catálogo completo, recomendador y descargas" },
   optimizer: { title: "Poma Optimizer", subtitle: "Diagnóstico basado en evidencia y soluciones autorizadas" },
-  automations: { title: "Poma Auto", subtitle: "Automatizaciones locales con disparadores, sonidos y acciones personalizables" },
-  history: { title: "Historial y Auditoría", subtitle: "Registro de Poma Guardian y copias de seguridad" },
+  automations: { title: "Poma Auto", subtitle: "Automatizaciones multi-día, atajos globales, sonidos y acciones" },
+  history: { title: "Historial y Auditoría", subtitle: "Actividad e investigaciones IA, auditoría, diagnósticos y copias" },
   version: { title: "Versión y Actualizaciones", subtitle: "Versión instalada, informes por versión y actualización integrada" },
-  settings: { title: "Configuración", subtitle: "Poma Vigilance, sonidos, alertas, permisos y datos locales" },
+  settings: { title: "Configuración", subtitle: "Poma Vigilance, cierre de procesos, sonidos, alertas y permisos" },
 };
 
 export function TopBar() {

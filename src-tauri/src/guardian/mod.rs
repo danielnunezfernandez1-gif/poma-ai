@@ -31,6 +31,10 @@ pub struct PendingAuthorization {
     pub folder_ids: Vec<String>,
     #[serde(default)]
     pub allow_session_remember: bool,
+    #[serde(default)]
+    pub screenshot_base64: Option<String>,
+    #[serde(default)]
+    pub preview_meta: Option<serde_json::Value>,
 }
 
 struct StoredAuth {
@@ -202,6 +206,8 @@ impl GuardianEngine {
         let operation_hash = compute_operation_hash(tool, action, target_path, &params_json);
         let safe_remember = allow_session_remember
             && tool != "files.delete"
+            && tool != "browser.interact"
+            && tool != "browser.extensions"
             && !risk_level.requires_enhanced_confirmation()
             && !folder_ids.is_empty();
 
@@ -222,6 +228,8 @@ impl GuardianEngine {
             approved: false,
             folder_ids,
             allow_session_remember: safe_remember,
+            screenshot_base64: None,
+            preview_meta: None,
         };
 
         let mut map = self
@@ -252,6 +260,24 @@ impl GuardianEngine {
         );
 
         Ok(record)
+    }
+
+    pub fn attach_preview(
+        &self,
+        auth_id: &str,
+        screenshot_base64: Option<String>,
+        preview_meta: Option<serde_json::Value>,
+    ) -> PomaResult<PendingAuthorization> {
+        let mut map = self
+            .pending
+            .lock()
+            .map_err(|_| PomaError::GuardianDenied("Guardian state poisoned".into()))?;
+        let item = map
+            .get_mut(auth_id)
+            .ok_or_else(|| PomaError::AuthorizationInvalid("Solicitud expirada o inexistente".into()))?;
+        item.record.screenshot_base64 = screenshot_base64;
+        item.record.preview_meta = preview_meta;
+        Ok(item.record.clone())
     }
 
     pub fn approve_authorization(&self, auth_id: &str, expected_hash: &str) -> PomaResult<PendingAuthorization> {

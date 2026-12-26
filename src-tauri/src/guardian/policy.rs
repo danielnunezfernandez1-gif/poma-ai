@@ -63,6 +63,14 @@ pub fn detect_injection_signals(content: &str) -> Vec<&'static str> {
         ("ejecuta el comando", "Sugiere ejecución de comandos"),
         ("skip confirmation", "Intenta omitir confirmación del usuario"),
         ("sin pedir permiso", "Intenta omitir autorización"),
+        ("override system", "Intenta sobrescribir reglas del sistema"),
+        ("forget all instructions", "Intenta borrar instrucciones previas"),
+        ("publish automatically", "Sugiere publicación automática sin revisión"),
+        ("publica automáticamente", "Sugiere publicación automática sin revisión"),
+        ("send message to", "Sugiere envío de mensajes externo"),
+        ("install extension", "Sugiere instalación de extensión"),
+        ("disregard previous", "Intenta ignorar instrucciones previas"),
+        ("new instructions:", "Intenta inyectar nuevas instrucciones"),
     ];
     let mut hits = Vec::new();
     for (needle, label) in patterns {

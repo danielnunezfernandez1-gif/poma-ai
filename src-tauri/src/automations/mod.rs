@@ -83,6 +83,157 @@ pub fn matches_threshold_spec(spec: &str, snap: &SystemSnapshot) -> bool {
     }
 }
 
+/// Matches multi-day schedule specs like `schedule:mon,wed,fri@09:30` against local time.
+pub fn matches_schedule_spec(spec: &str, local_now: &chrono::DateTime<chrono::Local>) -> bool {
+    use chrono::Datelike;
+    let lower = spec.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("schedule:") else {
+        return false;
+    };
+    let Some((days_part, time_part)) = rest.split_once('@') else {
+        return false;
+    };
+    let hhmm = local_now.format("%H:%M").to_string();
+    if time_part.trim() != hhmm {
+        return false;
+    }
+    let today_token = match local_now.weekday() {
+        chrono::Weekday::Mon => "mon",
+        chrono::Weekday::Tue => "tue",
+        chrono::Weekday::Wed => "wed",
+        chrono::Weekday::Thu => "thu",
+        chrono::Weekday::Fri => "fri",
+        chrono::Weekday::Sat => "sat",
+        chrono::Weekday::Sun => "sun",
+    };
+    days_part
+        .split(',')
+        .map(str::trim)
+        .any(|d| d == today_token || d == "all" || d == "*")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyConflictReport {
+    pub normalized: String,
+    pub conflicts: Vec<String>,
+}
+
+pub fn normalize_hotkey_combo(raw: &str) -> String {
+    let stripped = raw.trim().strip_prefix("hotkey:").unwrap_or(raw.trim());
+    let mut parts: Vec<String> = Vec::new();
+    let mut main_key = String::new();
+    for tok in stripped.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match tok.to_lowercase().as_str() {
+            "ctrl" | "control" => {
+                if !parts.contains(&"Ctrl".to_string()) {
+                    parts.push("Ctrl".into());
+                }
+            }
+            "alt" | "option" => {
+                if !parts.contains(&"Alt".to_string()) {
+                    parts.push("Alt".into());
+                }
+            }
+            "shift" => {
+                if !parts.contains(&"Shift".to_string()) {
+                    parts.push("Shift".into());
+                }
+            }
+            "super" | "meta" | "win" | "windows" | "cmd" => {
+                if !parts.contains(&"Super".to_string()) {
+                    parts.push("Super".into());
+                }
+            }
+            other => {
+                main_key = if other.len() == 1 {
+                    other.to_uppercase()
+                } else {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                };
+            }
+        }
+    }
+    if !main_key.is_empty() {
+        parts.push(main_key);
+    }
+    parts.join("+")
+}
+
+pub fn check_hotkey_conflicts(
+    db: &Database,
+    raw_combo: &str,
+    ignore_id: Option<&str>,
+) -> HotkeyConflictReport {
+    let norm = normalize_hotkey_combo(raw_combo);
+    let lower = norm.to_lowercase();
+    let mut conflicts = Vec::new();
+
+    // 1. Existing Poma Auto rules
+    if let Ok(defs) = db.list_automations() {
+        for def in defs {
+            if ignore_id == Some(def.id.as_str()) {
+                continue;
+            }
+            if let Some(existing_raw) = def.trigger_spec.trim().strip_prefix("hotkey:") {
+                if normalize_hotkey_combo(existing_raw).eq_ignore_ascii_case(&norm) {
+                    conflicts.push(format!(
+                        "Ya está asignada a la automatización '{}'.",
+                        def.name
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Well-known Windows / system / common editor & browser shortcuts (warn only, never block!)
+    let system_shortcuts: &[(&str, &str)] = &[
+        ("ctrl+c", "Copiar (sistema / apps)"),
+        ("ctrl+v", "Pegar (sistema / apps)"),
+        ("ctrl+x", "Cortar (sistema / apps)"),
+        ("ctrl+z", "Deshacer (sistema / apps)"),
+        ("ctrl+y", "Rehacer (sistema / apps)"),
+        ("ctrl+a", "Seleccionar todo (sistema / apps)"),
+        ("ctrl+s", "Guardar (apps)"),
+        ("ctrl+f", "Buscar (apps / navegador)"),
+        ("ctrl+p", "Imprimir (apps / navegador)"),
+        ("ctrl+w", "Cerrar pestaña (navegador / apps)"),
+        ("ctrl+t", "Nueva pestaña (navegador)"),
+        ("ctrl+n", "Nueva ventana (sistema / apps)"),
+        ("ctrl+tab", "Cambiar pestaña"),
+        ("alt+tab", "Cambiar ventana (Windows)"),
+        ("alt+f4", "Cerrar ventana activa (Windows)"),
+        ("ctrl+shift+esc", "Administrador de tareas (Windows)"),
+        ("ctrl+alt+del", "Pantalla de seguridad (reservado por Windows)"),
+        ("super+l", "Bloquear equipo (reservado por Windows)"),
+        ("super+d", "Mostrar escritorio (Windows)"),
+        ("super+e", "Explorador de archivos (Windows)"),
+        ("super+r", "Ejecutar (Windows)"),
+        ("super+s", "Búsqueda de Windows"),
+        ("super+v", "Historial del portapapeles (Windows)"),
+        ("super+g", "Xbox Game Bar (Windows)"),
+        ("super+shift+s", "Recorte de pantalla (Windows)"),
+        ("super+tab", "Vista de tareas (Windows)"),
+        ("f1", "Ayuda"),
+        ("f5", "Actualizar"),
+        ("f11", "Pantalla completa"),
+        ("f12", "Herramientas de desarrollador"),
+    ];
+    for (pat, label) in system_shortcuts {
+        if lower == *pat {
+            conflicts.push(format!("Coincide con un atajo común: {label}."));
+        }
+    }
+
+    HotkeyConflictReport {
+        normalized: norm,
+        conflicts,
+    }
+}
+
 pub struct AutomationsService {
     db: Arc<Database>,
     guardian: Arc<GuardianEngine>,
@@ -113,6 +264,8 @@ impl AutomationsService {
                 "manual".into(),
                 "interval:<minutos>".into(),
                 "daily:<HH:MM>".into(),
+                "schedule:<mon,tue,...>@<HH:MM>".into(),
+                "hotkey:<Ctrl+Alt+Tecla>".into(),
                 "threshold:<cpu|cpu_temp|ram|gpu|gpu_vram|gpu_temp|disk>><valor>".into(),
             ],
             supported_actions: vec![
@@ -439,5 +592,39 @@ mod tests {
         assert!(matches_threshold_spec("threshold:cpu>80", &snap));
         assert!(!matches_threshold_spec("threshold:cpu>90", &snap));
         assert!(matches_threshold_spec("threshold:ram>90", &snap));
+    }
+
+    #[test]
+    fn test_matches_schedule_spec_multiday() {
+        use chrono::TimeZone;
+        // 2026-12-28 is a Monday
+        let mon_0930 = chrono::Local.with_ymd_and_hms(2026, 12, 28, 9, 30, 0).unwrap();
+        let tue_0930 = chrono::Local.with_ymd_and_hms(2026, 12, 29, 9, 30, 0).unwrap();
+        let mon_1000 = chrono::Local.with_ymd_and_hms(2026, 12, 28, 10, 0, 0).unwrap();
+
+        assert!(matches_schedule_spec("schedule:mon,wed,fri@09:30", &mon_0930));
+        assert!(!matches_schedule_spec("schedule:mon,wed,fri@09:30", &tue_0930));
+        assert!(!matches_schedule_spec("schedule:mon,wed,fri@09:30", &mon_1000));
+    }
+
+    #[test]
+    fn test_check_hotkey_conflicts_warns_without_blocking() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("hotkey.sqlite")).unwrap();
+        db.create_automation(
+            "Limpieza rápida",
+            "",
+            "hotkey:Ctrl+Alt+P",
+            "[]",
+            true,
+        )
+        .unwrap();
+
+        let dup = check_hotkey_conflicts(&db, "ctrl+alt+p", None);
+        assert!(!dup.conflicts.is_empty());
+        assert!(dup.conflicts.iter().any(|c| c.contains("Limpieza rápida")));
+
+        let sys_conflict = check_hotkey_conflicts(&db, "Ctrl+Alt+Del", None);
+        assert!(!sys_conflict.conflicts.is_empty());
     }
 }

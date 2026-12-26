@@ -20,6 +20,7 @@ export function SettingsView() {
     externalAdapters,
     monitoringIntervalMs,
     setMonitoringIntervalMs,
+    setVigilanceEnabled,
     pushToast,
     refreshOverview,
   } = useApp();
@@ -27,8 +28,9 @@ export function SettingsView() {
   const [permissions, setPermissions] = useState<ToolPermission[]>([]);
   const [wipeConfirm, setWipeConfirm] = useState(false);
 
-  // Poma Vigilance unified toggle + notification sound + alert thresholds
+  // Poma Vigilance unified toggle + close behavior + notification sound + alert thresholds
   const [vigilance, setVigilance] = useState(false);
+  const [closeAllOnExit, setCloseAllOnExit] = useState(false);
   const [bgIntervalMs, setBgIntervalMs] = useState(15000);
   const [vigilanceSoundMode, setVigilanceSoundMode] = useState<"default" | "off" | "custom">("default");
   const [vigilanceSoundPath, setVigilanceSoundPath] = useState("");
@@ -47,7 +49,10 @@ export function SettingsView() {
         api.getSettings(),
       ]);
       setPermissions(perms);
-      setVigilance(settings.background_monitoring_enabled === "true");
+      const vig = settings.background_monitoring_enabled === "true";
+      setVigilance(vig);
+      setVigilanceEnabled(vig);
+      setCloseAllOnExit(settings.close_all_processes_on_exit === "true");
       setBgIntervalMs(Number(settings.background_interval_ms || "15000"));
       const sm = settings.vigilance_sound_mode;
       setVigilanceSoundMode(sm === "off" || sm === "custom" ? sm : "default");
@@ -61,7 +66,7 @@ export function SettingsView() {
     } catch (err) {
       pushToast("error", formatShortError(err));
     }
-  }, [nativeReady, pushToast]);
+  }, [nativeReady, pushToast, setVigilanceEnabled]);
 
   useEffect(() => {
     void loadConfig();
@@ -86,6 +91,7 @@ export function SettingsView() {
 
   const handleToggleVigilance = async (next: boolean) => {
     setVigilance(next);
+    setVigilanceEnabled(next);
     try {
       await Promise.all([
         api.setSetting("background_monitoring_enabled", String(next)),
@@ -96,7 +102,7 @@ export function SettingsView() {
       pushToast(
         "success",
         next
-          ? "Poma Vigilance activado: se ejecutará en segundo plano al iniciar el equipo."
+          ? "Poma Vigilance activado: ya aparece en la barra lateral debajo de Poma Guardian."
           : "Poma Vigilance desactivado: los avisos solo aparecerán mientras Poma AI esté abierto."
       );
     } catch (err) {
@@ -266,6 +272,33 @@ export function SettingsView() {
               type="checkbox"
               checked={vigilance}
               onChange={(e) => void handleToggleVigilance(e.target.checked)}
+              className="h-4 w-4 accent-emerald-500 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-3 border border-emerald-500/15 cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="text-mist-100 font-semibold">
+                Al pulsar X, cerrar todos los procesos asociados
+              </div>
+              <div className="text-2xs text-mist-400 leading-relaxed">
+                Cierra Poma AI junto con Ollama y LibreHardwareMonitor para no dejar procesos en segundo plano. Si <strong>Poma Vigilance</strong> está activado, al pulsar X quedará abierto únicamente el proceso de Poma Vigilance.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={closeAllOnExit}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setCloseAllOnExit(next);
+                void handleSaveSetting(
+                  "close_all_processes_on_exit",
+                  String(next),
+                  next
+                    ? "Cierre total de procesos activado."
+                    : "Cierre estándar activado."
+                );
+              }}
               className="h-4 w-4 accent-emerald-500 shrink-0"
             />
           </label>

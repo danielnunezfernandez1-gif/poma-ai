@@ -76,9 +76,9 @@ export function OllamaView() {
       <section className="poma-panel p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-mist-100">Proveedor local: Ollama</h2>
+            <h2 className="text-sm font-semibold text-mist-100">Modelos · Ollama</h2>
             <p className="text-2xs text-mist-400">
-              Detección automática mediante la API oficial. Controla el servicio local, descubre recomendaciones según tu PC e instala o elimina modelos directamente desde Poma AI.
+              Detección automática mediante la API oficial. Controla el servicio local, busca en el catálogo ampliado y en la biblioteca oficial de Ollama, e instala o elimina modelos directamente.
             </p>
           </div>
           <span

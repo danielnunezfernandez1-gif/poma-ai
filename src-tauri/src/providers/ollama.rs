@@ -567,6 +567,37 @@ impl OllamaProvider {
         Ok(format!("Modelo '{model}' eliminado correctamente de Ollama."))
     }
 
+    pub async fn search_library_online(query: &str) -> PomaResult<Vec<OnlineCatalogModel>> {
+        let q = query.trim();
+        let url = if q.is_empty() {
+            "https://ollama.com/library".to_string()
+        } else {
+            let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            format!("https://ollama.com/search?q={encoded}")
+        };
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .user_agent("PomaAI/0.5.0")
+            .build()?;
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PomaError::Network(format!("No se pudo consultar la biblioteca de Ollama: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(PomaError::Network(format!(
+                "ollama.com respondió HTTP {}.",
+                resp.status()
+            )));
+        }
+        let html = resp
+            .text()
+            .await
+            .map_err(|e| PomaError::Network(format!("Error leyendo biblioteca de Ollama: {e}")))?;
+        Ok(parse_ollama_search_html(&html))
+    }
+
     async fn fetch_capabilities(&self, model_name: &str) -> ModelCapabilities {
         let url = format!("{}/api/show", self.base_url);
         let resp = self
@@ -641,6 +672,74 @@ pub fn normalize_url(raw: &str) -> PomaResult<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnlineCatalogModel {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+pub fn parse_ollama_search_html(html: &str) -> Vec<OnlineCatalogModel> {
+    use scraper::{Html, Selector};
+    let doc = Html::parse_document(html);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Ok(link_sel) = Selector::parse("a[href^='/library/']") else {
+        return out;
+    };
+    let desc_sel = Selector::parse("p").ok();
+    let tag_sel = Selector::parse("span").ok();
+
+    for el in doc.select(&link_sel) {
+        let href = el.value().attr("href").unwrap_or("").trim();
+        let slug = href
+            .trim_start_matches("/library/")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if slug.is_empty() || !seen.insert(slug.clone()) {
+            continue;
+        }
+        let description = desc_sel
+            .as_ref()
+            .and_then(|s| el.select(s).next())
+            .map(|p| {
+                p.text()
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let mut tags = Vec::new();
+        if let Some(ref ts) = tag_sel {
+            for sp in el.select(ts) {
+                let t = sp.text().collect::<String>().trim().to_lowercase();
+                if !t.is_empty()
+                    && t.len() <= 16
+                    && (t.ends_with('b') || t.ends_with('m') || matches!(t.as_str(), "tools" | "vision" | "thinking" | "embedding"))
+                    && !tags.contains(&t)
+                {
+                    tags.push(t);
+                }
+            }
+        }
+        out.push(OnlineCatalogModel {
+            name: friendly_model_display_name(&slug),
+            slug,
+            description,
+            tags,
+        });
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
 }
 
 fn friendly_model_display_name(tag: &str) -> String {
@@ -925,23 +1024,30 @@ impl AIProvider for OllamaProvider {
             let mut think_suppressed = req.think == Some(false);
             let mut retries: u32 = 0;
 
-            let mut resp = self
-                .client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| PomaError::Provider {
-                    provider: "ollama".into(),
-                    message: format!("Error al conectar con Ollama: {e}"),
-                })?;
+            let mut resp = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(PomaError::Cancelled);
+                }
+                r = self.client.post(&url).json(&body).send() => {
+                    r.map_err(|e| PomaError::Provider {
+                        provider: "ollama".into(),
+                        message: format!("Error al conectar con Ollama: {e}"),
+                    })?
+                }
+            };
 
             // Transparent fallback (up to 2 retries) if server/model rejects `think` or `tools` with HTTP 400
             for _ in 0..2 {
+                if cancel.is_cancelled() {
+                    return Err(PomaError::Cancelled);
+                }
                 if resp.status().is_success() || resp.status() != reqwest::StatusCode::BAD_REQUEST {
                     break;
                 }
-                let err_txt = resp.text().await.unwrap_or_default();
+                let err_txt = tokio::select! {
+                    _ = cancel.cancelled() => return Err(PomaError::Cancelled),
+                    t = resp.text() => t.unwrap_or_default(),
+                };
                 let err_lower = err_txt.to_lowercase();
                 let mut stripped = false;
                 if sent_think && (err_lower.contains("think") || err_lower.contains("unknown field")) {
@@ -966,16 +1072,17 @@ impl AIProvider for OllamaProvider {
                     });
                 }
                 retries += 1;
-                resp = self
-                    .client
-                    .post(&url)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| PomaError::Provider {
-                        provider: "ollama".into(),
-                        message: format!("Error al conectar con Ollama: {e}"),
-                    })?;
+                resp = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(PomaError::Cancelled);
+                    }
+                    r = self.client.post(&url).json(&body).send() => {
+                        r.map_err(|e| PomaError::Provider {
+                            provider: "ollama".into(),
+                            message: format!("Error al conectar con Ollama: {e}"),
+                        })?
+                    }
+                };
             }
 
             if !resp.status().is_success() {
@@ -996,6 +1103,9 @@ impl AIProvider for OllamaProvider {
             let mut duration_ms: Option<i64> = None;
 
             loop {
+                if cancel.is_cancelled() {
+                    return Err(PomaError::Cancelled);
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         return Err(PomaError::Cancelled);
@@ -1005,6 +1115,9 @@ impl AIProvider for OllamaProvider {
                             Some(Ok(bytes)) => {
                                 buffer.push_str(&String::from_utf8_lossy(&bytes));
                                 while let Some(newline_pos) = buffer.find('\n') {
+                                    if cancel.is_cancelled() {
+                                        return Err(PomaError::Cancelled);
+                                    }
                                     let line = buffer[..newline_pos].trim().to_string();
                                     buffer.drain(..=newline_pos);
                                     if line.is_empty() {
@@ -1289,5 +1402,87 @@ mod tests {
         assert!(!status.reachable);
         assert!(!status.running);
         assert!(status.error.is_some());
+    }
+
+    #[test]
+    fn test_parse_ollama_search_html_extracts_slug_desc_and_tags() {
+        let html = r#"
+        <html><body>
+          <a href="/library/qwen3">
+            <p>Latest Qwen 3 family models for chat and reasoning.</p>
+            <span>0.6b</span><span>4b</span><span>8b</span><span>tools</span><span>thinking</span>
+          </a>
+          <a href="/library/gemma3">
+            <p>Lightweight multimodal models from Google.</p>
+            <span>1b</span><span>4b</span><span>vision</span>
+          </a>
+        </body></html>
+        "#;
+        let parsed = parse_ollama_search_html(html);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].slug, "qwen3");
+        assert!(parsed[0].description.contains("Qwen 3"));
+        assert!(parsed[0].tags.contains(&"4b".to_string()));
+        assert!(parsed[0].tags.contains(&"tools".to_string()));
+        assert_eq!(parsed[1].slug, "gemma3");
+        assert!(parsed[1].tags.contains(&"vision".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_ollama_cancel_aborts_waiting_headers_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                // Delay response headers by 5 seconds to simulate slow TTFT / reasoning
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let provider = OllamaProvider::new(
+            "ollama-local".into(),
+            "Ollama Local".into(),
+            format!("http://{addr}"),
+        )
+        .unwrap();
+
+        let cancel = CancelFlag::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let err = provider
+            .stream_chat(
+                ChatRequest {
+                    model: "qwen3:8b".into(),
+                    messages: vec![ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Hola".into(),
+                        tool_calls: None,
+                        tool_name: None,
+                    }],
+                    temperature: Some(0.2),
+                    tools: None,
+                    think: Some(false),
+                    keep_alive: None,
+                },
+                cancel,
+                Box::new(|_, _, _, _| {}),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, PomaError::Cancelled), "Expected Cancelled, got {err:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "Cancellation took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

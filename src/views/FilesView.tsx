@@ -6,12 +6,14 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   Save,
   Search,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { BrowserPermissionsPanel } from "../components/BrowserPermissionsPanel";
 import { formatBytes, formatShortError } from "../lib/format";
 import { api } from "../lib/tauri";
 import type {
@@ -29,9 +31,11 @@ export function FilesView() {
     confirmWithGuardian,
     refreshOverview,
     pendingFolderRequests,
+    pendingBrowserRequests,
     refreshFolderRequests,
     setActiveSection,
   } = useApp();
+  const [guardianTab, setGuardianTab] = useState<"folders" | "browsers">("folders");
   const [folders, setFolders] = useState<AuthorizedFolder[]>([]);
   const [newPath, setNewPath] = useState("");
   const [newLabel, setNewLabel] = useState("");
@@ -246,6 +250,43 @@ export function FilesView() {
 
   return (
     <div className="space-y-4 max-w-[1400px] mx-auto">
+      <div className="flex flex-wrap items-center gap-1 rounded-lg border border-emerald-500/15 bg-obsidian-900 p-1 w-fit">
+        <button
+          type="button"
+          onClick={() => setGuardianTab("folders")}
+          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            guardianTab === "folders" ? "bg-forest-800 text-emerald-200" : "text-mist-400 hover:text-mist-100"
+          }`}
+        >
+          <Folder className="h-3.5 w-3.5" />
+          Carpetas y archivos
+          {pendingFolderRequests.length > 0 && (
+            <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] text-amber-300">
+              {pendingFolderRequests.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setGuardianTab("browsers")}
+          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            guardianTab === "browsers" ? "bg-forest-800 text-emerald-200" : "text-mist-400 hover:text-mist-100"
+          }`}
+        >
+          <Globe className="h-3.5 w-3.5" />
+          Navegadores y perfiles
+          {pendingBrowserRequests.length > 0 && (
+            <span className="rounded-full bg-amber-500/20 px-1.5 text-[10px] text-amber-300">
+              {pendingBrowserRequests.length}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {guardianTab === "browsers" ? (
+        <BrowserPermissionsPanel />
+      ) : (
+        <>
       {/* Pending AI folder access requests */}
       {pendingFolderRequests.length > 0 && (
         <section className="rounded-xl border border-amber-500/40 bg-amber-950/20 p-4 space-y-3">
@@ -650,6 +691,8 @@ export function FilesView() {
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

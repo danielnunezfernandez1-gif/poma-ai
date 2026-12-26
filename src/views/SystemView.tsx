@@ -14,11 +14,11 @@ import {
   Square,
   Thermometer,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MetricSparkline } from "../components/MetricSparkline";
 import { formatBytes, formatShortError, formatUptime } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { LhmStatus, SystemSnapshot } from "../lib/types";
+import type { LhmStatus, SystemSnapshot, ThermalSensorInfo } from "../lib/types";
 import { useApp } from "../store/appStore";
 
 const MAX_POINTS = 36;
@@ -28,6 +28,9 @@ export function SystemView() {
   const [snap, setSnap] = useState<SystemSnapshot | null>(null);
   const [lhmStatus, setLhmStatus] = useState<LhmStatus | null>(null);
   const [lhmBusy, setLhmBusy] = useState(false);
+  const [showSensors, setShowSensors] = useState(false);
+  const [thermalSensors, setThermalSensors] = useState<ThermalSensorInfo[]>([]);
+  const lhmTimersRef = useRef<number[]>([]);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [cpuTempHistory, setCpuTempHistory] = useState<number[]>([]);
   const [ramHistory, setRamHistory] = useState<number[]>([]);
@@ -42,6 +45,25 @@ export function SystemView() {
 
   const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      for (const id of lhmTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      lhmTimersRef.current = [];
+    };
+  }, []);
+
+  const loadThermalDiagnostics = useCallback(async () => {
+    if (!nativeReady) return;
+    try {
+      const list = await api.getThermalDiagnostics();
+      setThermalSensors(list);
+    } catch {
+      setThermalSensors([]);
+    }
+  }, [nativeReady]);
 
   const refreshLhm = useCallback(async () => {
     if (!nativeReady) return;
@@ -109,13 +131,23 @@ export function SystemView() {
 
   const handleStartLhm = async () => {
     setLhmBusy(true);
+    for (const id of lhmTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    lhmTimersRef.current = [];
     try {
       const msg = await api.startLhmService();
       pushToast("success", msg);
-      window.setTimeout(() => {
-        void refreshLhm();
-        void poll(false);
-      }, 2500);
+      for (const delayMs of [1000, 2500, 4500, 7000, 10000]) {
+        const id = window.setTimeout(() => {
+          void refreshLhm();
+          void poll(false);
+          if (showSensors) {
+            void loadThermalDiagnostics();
+          }
+        }, delayMs);
+        lhmTimersRef.current.push(id);
+      }
     } catch (err) {
       pushToast("error", formatShortError(err));
     } finally {
@@ -437,8 +469,39 @@ export function SystemView() {
               {ramTempHistory.length > 0 ? (
                 <MetricSparkline values={ramTempHistory} max={100} color="#f59e0b" />
               ) : (
-                <div className="flex h-[56px] items-center rounded-lg border border-emerald-500/10 bg-obsidian-950/60 px-3 text-xs text-mist-500">
-                  Tus módulos RAM o el SO no exponen sensor térmico SPD (no se inventan métricas).
+                <div className="space-y-1.5">
+                  <div className="flex h-[56px] items-center rounded-lg border border-emerald-500/10 bg-obsidian-950/60 px-3 text-xs text-mist-500">
+                    Tus módulos RAM o el SO no exponen sensor térmico SPD (no se inventan métricas).
+                  </div>
+                  {nativeReady && (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !showSensors;
+                          setShowSensors(next);
+                          if (next) void loadThermalDiagnostics();
+                        }}
+                        className="text-2xs text-emerald-400 hover:text-emerald-300 underline"
+                      >
+                        {showSensors ? "Ocultar diagnóstico de sensores LHM" : "Ver sensores térmicos reales detectados (LHM)"}
+                      </button>
+                      {showSensors && (
+                        <div className="max-h-32 overflow-y-auto rounded-lg border border-emerald-500/10 bg-obsidian-950 p-2 text-[11px] space-y-0.5">
+                          {thermalSensors.length === 0 ? (
+                            <div className="text-mist-500">LHM no expone sensores HTTP en este momento (verifica que esté ejecutándose).</div>
+                          ) : (
+                            thermalSensors.map((s, i) => (
+                              <div key={i} className="flex justify-between gap-2 text-mist-300">
+                                <span className="truncate">{s.hardware} · {s.name}</span>
+                                <span className="font-mono text-amber-300 shrink-0">{s.value_c.toFixed(1)} °C</span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -3,7 +3,9 @@ import {
   CheckCircle2,
   Cpu,
   Download,
+  Globe,
   HardDrive,
+  Loader2,
   Pause,
   Play,
   Search,
@@ -22,7 +24,21 @@ import {
   type CatalogModel,
 } from "../lib/ollamaCatalog";
 import { api } from "../lib/tauri";
+import type { OnlineCatalogModel } from "../lib/types";
 import { useApp } from "../store/appStore";
+
+function normalizeModelSearch(s: string): string {
+  return s.toLowerCase().replace(/[\s\-_:/.]+/g, "");
+}
+
+function normalizeCustomTag(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s*:\s*/g, ":")
+    .replace(/([a-z])\s+(\d)/g, "$1$2")
+    .replace(/\s+/g, "-");
+}
 
 interface PendingWarning {
   tag: string;
@@ -53,6 +69,9 @@ export function OllamaModelManager() {
   const [deletingTag, setDeletingTag] = useState<string | null>(null);
   const [confirmDeleteTag, setConfirmDeleteTag] = useState<string | null>(null);
   const [pendingWarning, setPendingWarning] = useState<PendingWarning | null>(null);
+  const [onlineResults, setOnlineResults] = useState<OnlineCatalogModel[] | null>(null);
+  const [onlineError, setOnlineError] = useState<string | null>(null);
+  const [searchingOnline, setSearchingOnline] = useState(false);
 
   useEffect(() => {
     if (!nativeReady) return;
@@ -89,24 +108,51 @@ export function OllamaModelManager() {
   );
 
   const filteredCatalog = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const raw = search.trim().toLowerCase();
+    const norm = normalizeModelSearch(raw);
+    const tokens = raw.split(/[\s\-_:/.]+/).filter(Boolean);
     return OLLAMA_CATALOG.filter((m) => {
       if (activeCategory !== "Todas" && m.category !== activeCategory) return false;
-      if (!q) return true;
-      return (
-        m.tag.toLowerCase().includes(q) ||
-        m.name.toLowerCase().includes(q) ||
-        m.category.toLowerCase().includes(q) ||
-        m.description.toLowerCase().includes(q)
-      );
+      if (!raw) return true;
+      const haystackRaw = `${m.tag} ${m.name} ${m.category} ${m.description} ${m.params}`.toLowerCase();
+      const haystackNorm = normalizeModelSearch(`${m.tag}${m.name}${m.params}`);
+      if (haystackRaw.includes(raw) || (norm.length > 0 && haystackNorm.includes(norm))) {
+        return true;
+      }
+      if (tokens.length > 1) {
+        return tokens.every((tok) => haystackRaw.includes(tok) || haystackNorm.includes(tok));
+      }
+      return false;
     }).sort((a, b) => a.tier - b.tier || a.sizeGb - b.sizeGb);
   }, [search, activeCategory]);
 
-  const customQueryTag = search.trim();
+  const customQueryTag = normalizeCustomTag(search);
   const showCustomInstall =
     customQueryTag.length >= 2 &&
-    !customQueryTag.includes(" ") &&
-    !OLLAMA_CATALOG.some((m) => m.tag.toLowerCase() === customQueryTag.toLowerCase());
+    !OLLAMA_CATALOG.some(
+      (m) =>
+        m.tag.toLowerCase() === customQueryTag ||
+        normalizeModelSearch(m.tag) === normalizeModelSearch(customQueryTag)
+    );
+
+  const handleSearchOnline = async () => {
+    const q = search.trim();
+    if (!nativeReady) return;
+    setSearchingOnline(true);
+    setOnlineError(null);
+    try {
+      const list = await api.searchOllamaLibrary(q);
+      setOnlineResults(list);
+      if (list.length === 0) {
+        setOnlineError("No se encontraron modelos en ollama.com para esa búsqueda.");
+      }
+    } catch (err) {
+      setOnlineResults([]);
+      setOnlineError(`No se pudo consultar la biblioteca online (${formatShortError(err)}).`);
+    } finally {
+      setSearchingOnline(false);
+    }
+  };
 
   const startPullDirect = async (tag: string) => {
     if (!nativeReady) return;
@@ -407,17 +453,44 @@ export function OllamaModelManager() {
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs font-semibold text-mist-100">
-            Catálogo de modelos de Ollama
+            Catálogo de modelos de Ollama ({OLLAMA_CATALOG.length} modelos)
           </div>
-          <div className="relative flex-1 min-w-[220px] max-w-sm">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-mist-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por nombre o escribir tag (ej. qwen3:14b)..."
-              className="poma-input !pl-8 !py-1.5 text-xs"
-            />
+          <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[260px]">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-mist-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  if (!e.target.value.trim()) {
+                    setOnlineResults(null);
+                    setOnlineError(null);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && search.trim().length >= 2) {
+                    void handleSearchOnline();
+                  }
+                }}
+                placeholder="Buscar modelo o tag (ej. Qwen 3:4b)..."
+                className="poma-input !pl-8 !py-1.5 text-xs"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={!nativeReady || searchingOnline}
+              onClick={() => void handleSearchOnline()}
+              className="poma-btn-secondary !py-1.5 !px-2.5 !text-2xs shrink-0"
+              title="Buscar directamente en la biblioteca oficial de ollama.com"
+            >
+              {searchingOnline ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+              ) : (
+                <Globe className="h-3.5 w-3.5 text-emerald-400" />
+              )}
+              Buscar online
+            </button>
           </div>
         </div>
 
@@ -438,6 +511,75 @@ export function OllamaModelManager() {
             </button>
           ))}
         </div>
+
+        {/* Online library results */}
+        {(onlineError || (onlineResults && onlineResults.length > 0)) && (
+          <div className="rounded-lg border border-emerald-500/25 bg-obsidian-950/90 p-3 space-y-2">
+            <div className="flex items-center justify-between text-2xs">
+              <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                <Globe className="h-3.5 w-3.5" />
+                Resultados en ollama.com/library ({onlineResults?.length ?? 0})
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setOnlineResults(null);
+                  setOnlineError(null);
+                }}
+                className="text-mist-400 hover:text-mist-200"
+              >
+                Cerrar
+              </button>
+            </div>
+            {onlineError && (
+              <p className="text-2xs text-amber-300">{onlineError}</p>
+            )}
+            {onlineResults && onlineResults.length > 0 && (
+              <div className="max-h-56 overflow-y-auto divide-y divide-emerald-500/10 rounded border border-emerald-500/10">
+                {onlineResults.map((om) => {
+                  const sizeTags = om.tags.filter((t) => /^\d+(\.\d+)?[bm]$/.test(t));
+                  const tagsToShow = sizeTags.length > 0 ? sizeTags.slice(0, 6) : ["latest"];
+                  return (
+                    <div key={om.slug} className="p-2.5 space-y-1.5 text-xs">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="font-semibold text-mist-100">{om.name}</span>
+                        <span className="font-mono text-2xs text-mist-400">{om.slug}</span>
+                      </div>
+                      {om.description && (
+                        <p className="text-2xs text-mist-400 line-clamp-2">{om.description}</p>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        {tagsToShow.map((t) => {
+                          const fullTag = `${om.slug}:${t}`;
+                          const inst = isInstalled(fullTag);
+                          return inst ? (
+                            <span
+                              key={fullTag}
+                              className="poma-badge bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px]"
+                            >
+                              {fullTag} · Instalado
+                            </span>
+                          ) : (
+                            <button
+                              key={fullTag}
+                              type="button"
+                              disabled={!nativeReady || !ollamaStatus?.reachable}
+                              onClick={() => void startPullDirect(fullTag)}
+                              className="poma-btn-secondary !py-0.5 !px-2 !text-[10px] font-mono"
+                            >
+                              <Download className="h-2.5 w-2.5 text-emerald-400" />
+                              {fullTag}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Direct custom tag install if user typed any Ollama model tag */}
         {showCustomInstall && (

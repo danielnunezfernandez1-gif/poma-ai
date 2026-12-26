@@ -6,22 +6,35 @@ import type {
   AiWriteRequestEvent,
   AppOverview,
   AuditLogEntry,
+  AuthorizedBrowserProfile,
   AuthorizedFolder,
   AutomationCapabilityInfo,
   AutomationDefinition,
   AutomationRunResult,
   AutomationStep,
   BackupRecord,
+  BridgeStatus,
+  BrowserAccessRequestRecord,
+  BrowserActionRequestEvent,
+  BrowserExtensionInfo,
+  BrowserOptimizationReport,
+  ChatActivityEvent,
+  ChatCancelledEvent,
+  ChatDoneEvent,
   ChatProject,
+  ChatStatusEvent,
   ChatStreamChunk,
   ConversationRecord,
+  DiscoveredBrowserProfile,
   DiscoveryResponse,
   FileEntry,
   FileReadResult,
   FolderAccessRequestRecord,
+  HotkeyConflictReport,
   LhmStatus,
   MessageRecord,
   OllamaPullProgress,
+  OnlineCatalogModel,
   OptimizationFinding,
   OptimizerFixResult,
   PendingAuthorization,
@@ -31,11 +44,13 @@ import type {
   ProviderConfig,
   SystemAlert,
   SystemSnapshot,
+  ThermalSensorInfo,
   ToolPermission,
   UpdateCheckResult,
   UpdateInstallResult,
   UpdateProgressEvent,
   VersionInfo,
+  VigilanceReport,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -119,7 +134,7 @@ export const api = {
   deleteConversation: (conversationId: string) =>
     call<void>("delete_conversation", { conversationId }),
   cancelChatGeneration: (conversationId: string) =>
-    call<void>("cancel_chat_generation", { conversationId }),
+    call<string | null>("cancel_chat_generation", { conversationId }),
   sendChatMessage: (
     conversationId: string,
     content: string,
@@ -259,13 +274,25 @@ export const api = {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<ChatStreamChunk>("poma://chat-chunk", (e) => cb(e.payload));
   },
-  onChatError: (cb: (payload: { conversation_id: string; error: string }) => void): Promise<UnlistenFn> => {
+  onChatStatus: (cb: (ev: ChatStatusEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
-    return listen("poma://chat-error", (e) => cb(e.payload as { conversation_id: string; error: string }));
+    return listen<ChatStatusEvent>("poma://chat-status", (e) => cb(e.payload));
   },
-  onChatCancelled: (cb: (payload: { conversation_id: string }) => void): Promise<UnlistenFn> => {
+  onChatDone: (cb: (ev: ChatDoneEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
-    return listen("poma://chat-cancelled", (e) => cb(e.payload as { conversation_id: string }));
+    return listen<ChatDoneEvent>("poma://chat-done", (e) => cb(e.payload));
+  },
+  onChatActivity: (cb: (ev: ChatActivityEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<ChatActivityEvent>("poma://chat-activity", (e) => cb(e.payload));
+  },
+  onChatError: (cb: (payload: { conversation_id: string; turn_id?: string | null; error: string }) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen("poma://chat-error", (e) => cb(e.payload as { conversation_id: string; turn_id?: string | null; error: string }));
+  },
+  onChatCancelled: (cb: (payload: ChatCancelledEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen("poma://chat-cancelled", (e) => cb(e.payload as ChatCancelledEvent));
   },
   onSystemAlerts: (cb: (alerts: SystemAlert[]) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
@@ -278,6 +305,22 @@ export const api = {
   onFolderAccessResolved: (cb: (req: FolderAccessRequestRecord) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<FolderAccessRequestRecord>("poma://folder-access-resolved", (e) => cb(e.payload));
+  },
+  onBrowserAccessRequest: (cb: (req: BrowserAccessRequestRecord) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<BrowserAccessRequestRecord>("poma://browser-access-request", (e) => cb(e.payload));
+  },
+  onBrowserAccessResolved: (cb: (req: BrowserAccessRequestRecord) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<BrowserAccessRequestRecord>("poma://browser-access-resolved", (e) => cb(e.payload));
+  },
+  onBrowserActionRequest: (cb: (ev: BrowserActionRequestEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<BrowserActionRequestEvent>("poma://browser-action-request", (e) => cb(e.payload));
+  },
+  onVigilanceSpike: (cb: (spikes: unknown[]) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<unknown[]>("poma://vigilance-spike", (e) => cb(e.payload));
   },
   onAutomationRan: (cb: (res: AutomationRunResult) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
@@ -300,11 +343,76 @@ export const api = {
     return listen<PlaySoundEvent>("poma://play-sound", (e) => cb(e.payload));
   },
 
-  // LibreHardwareMonitor lifecycle
+  // LibreHardwareMonitor lifecycle & thermal diagnostics
   getLhmStatus: () => call<LhmStatus>("get_lhm_status"),
   startLhmService: () => call<string>("start_lhm_service"),
   stopLhmService: () => call<string>("stop_lhm_service"),
   pickLhmExeDialog: () => call<string | null>("pick_lhm_exe_dialog"),
+  getThermalDiagnostics: () => call<ThermalSensorInfo[]>("get_thermal_diagnostics"),
+
+  // v0.5.0: Chat Activity, Vigilance Patterns, Ollama Online Catalog, Hotkeys, Browser
+  listChatActivity: (conversationId: string, limit = 150) =>
+    call<ChatActivityEvent[]>("list_chat_activity", { conversationId, limit }),
+  listRecentChatActivity: (limit = 200) =>
+    call<ChatActivityEvent[]>("list_recent_chat_activity", { limit }),
+  getVigilanceReport: () => call<VigilanceReport>("get_vigilance_report"),
+  clearVigilanceHistory: () => call<void>("clear_vigilance_history"),
+  searchOllamaLibrary: (query: string) =>
+    call<OnlineCatalogModel[]>("search_ollama_library", { query }),
+  checkHotkeyConflicts: (combo: string, ignoreId?: string | null) =>
+    call<HotkeyConflictReport>("check_hotkey_conflicts", { combo, ignoreId: ignoreId ?? null }),
+  syncAutomationHotkeys: () => call<string[]>("sync_automation_hotkeys"),
+  discoverBrowserProfiles: () => call<DiscoveredBrowserProfile[]>("discover_browser_profiles"),
+  listAuthorizedBrowserProfiles: () =>
+    call<AuthorizedBrowserProfile[]>("list_authorized_browser_profiles"),
+  authorizeBrowserProfile: (payload: {
+    browserKind: string;
+    browserName: string;
+    profileId: string;
+    profileName: string;
+    profilePath: string;
+    isManaged: boolean;
+    canRead: boolean;
+    canInteract: boolean;
+    canExtensions: boolean;
+    canOptimize: boolean;
+  }) => call<AuthorizedBrowserProfile>("authorize_browser_profile", payload),
+  removeAuthorizedBrowserProfile: (id: string) =>
+    call<void>("remove_authorized_browser_profile", { id }),
+  listBrowserAccessRequests: (onlyPending = false) =>
+    call<BrowserAccessRequestRecord[]>("list_browser_access_requests", { onlyPending }),
+  resolveBrowserAccessRequest: (
+    requestId: string,
+    approved: boolean,
+    scopes?: { canRead?: boolean; canInteract?: boolean; canExtensions?: boolean; canOptimize?: boolean }
+  ) =>
+    call<BrowserAccessRequestRecord | null>("resolve_browser_access_request", {
+      requestId,
+      approved,
+      canRead: scopes?.canRead ?? true,
+      canInteract: scopes?.canInteract ?? false,
+      canExtensions: scopes?.canExtensions ?? false,
+      canOptimize: scopes?.canOptimize ?? false,
+    }),
+  getBrowserBridgeStatus: () => call<BridgeStatus>("get_browser_bridge_status"),
+  listBrowserExtensions: (profilePath: string) =>
+    call<BrowserExtensionInfo[]>("list_browser_extensions", { profilePath }),
+  analyzeBrowserProfile: (profilePath: string) =>
+    call<BrowserOptimizationReport>("analyze_browser_profile", { profilePath }),
+  cleanBrowserProfileCaches: (browserKind: string, profilePath: string) =>
+    call<number>("clean_browser_profile_caches", { browserKind, profilePath }),
+  getExtensionStoreSearchUrl: (browserKind: string, query: string) =>
+    call<string>("get_extension_store_search_url", { browserKind, query }),
+  executeBrowserAction: (payload: {
+    authId: string;
+    browserKind: string;
+    profilePath: string;
+    action: string;
+    url: string;
+    selector: string;
+    text: string;
+  }) => call<string>("execute_browser_action", payload),
+  closeManagedBrowserSessions: () => call<void>("close_managed_browser_sessions"),
 
   // Native dialogs & notification sounds
   pickFolderDialog: () => call<string | null>("pick_folder_dialog"),

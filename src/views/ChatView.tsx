@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  ArrowDown,
   Check,
   Clock,
   Copy,
@@ -16,10 +17,11 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChatActivityDrawer } from "../components/ChatActivityDrawer";
 import { MarkdownView } from "../components/MarkdownView";
 import { formatShortError } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { ChatProject, ConversationRecord, MessageRecord, ProjectFolder } from "../lib/types";
+import type { ChatActivityEvent, ChatProject, ConversationRecord, MessageRecord, ProjectFolder } from "../lib/types";
 import { useApp } from "../store/appStore";
 
 function formatElapsed(ms: number): string {
@@ -67,10 +69,27 @@ export function ChatView() {
   const [renameConvText, setRenameConvText] = useState("");
 
   const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [activityEvents, setActivityEvents] = useState<ChatActivityEvent[]>([]);
+  const [showActivity, setShowActivity] = useState(false);
+  const [isAtBottom, setIsAtBottom] = useState(true);
   const [input, setInput] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    setIsAtBottom(true);
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setIsAtBottom(distance <= 48);
+  }, []);
 
   const activeConv = useMemo(
     () => conversations.find((c) => c.id === activeId) ?? null,
@@ -119,6 +138,19 @@ export function ChatView() {
     [nativeReady, pushToast]
   );
 
+  const loadActivity = useCallback(
+    async (convId: string) => {
+      if (!nativeReady) return;
+      try {
+        const list = await api.listChatActivity(convId, 150);
+        setActivityEvents(list);
+      } catch {
+        // ignore if empty
+      }
+    },
+    [nativeReady]
+  );
+
   useEffect(() => {
     void loadSidebarData();
   }, [loadSidebarData]);
@@ -126,25 +158,48 @@ export function ChatView() {
   useEffect(() => {
     if (activeId) {
       void loadMessages(activeId);
+      void loadActivity(activeId);
+      setIsAtBottom(true);
     } else {
       setMessages([]);
+      setActivityEvents([]);
     }
-  }, [activeId, loadMessages]);
+  }, [activeId, loadMessages, loadActivity]);
+
+  // Live subscription to per-chat activity events
+  useEffect(() => {
+    if (!nativeReady || !activeId) return;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onChatActivity((ev) => {
+        if (ev.conversation_id === activeId) {
+          setActivityEvents((prev) => [ev, ...prev.filter((p) => p.id !== ev.id)]);
+        }
+      })
+      .then((u) => {
+        unlisten = u;
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [nativeReady, activeId]);
 
   // Reload persisted messages automatically when a background generation finishes!
   useEffect(() => {
     if (prevStreamingRef.current && !isStreaming && activeId) {
       void loadMessages(activeId);
+      void loadActivity(activeId);
       void loadSidebarData();
     }
     prevStreamingRef.current = isStreaming;
-  }, [isStreaming, activeId, loadMessages, loadSidebarData]);
+  }, [isStreaming, activeId, loadMessages, loadActivity, loadSidebarData]);
 
+  // Only auto-scroll if the user is already near the bottom! Never fight user scrolling up.
   useEffect(() => {
-    if (scrollRef.current) {
+    if (isAtBottom && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, activeGen?.text]);
+  }, [messages.length, isStreaming, isAtBottom]);
 
   const filteredConversations = useMemo(() => {
     if (selectedProjectFilter === "all") return conversations;
@@ -404,10 +459,10 @@ export function ChatView() {
 
   const handleCancel = async () => {
     if (!activeId) return;
+    endGeneration(activeId, true);
     try {
       await api.cancelChatGeneration(activeId);
-      endGeneration(activeId);
-      pushToast("info", "Generación cancelada.");
+      pushToast("info", "Generación detenida.");
     } catch (err) {
       pushToast("error", formatShortError(err));
     }
@@ -915,13 +970,18 @@ export function ChatView() {
         )}
 
         {/* Messages */}
-        <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+        <div className="relative flex-1 min-h-0">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="h-full overflow-y-auto px-6 py-5 space-y-5"
+        >
           {messages.length === 0 && !isStreaming && (
             <div className="flex h-full flex-col items-center justify-center text-center max-w-md mx-auto space-y-3">
               <img src="/poma-logo.png" alt="Poma AI" className="h-12 w-12 rounded-xl opacity-90 object-cover" />
               <div className="text-base font-semibold text-mist-100">¿En qué trabajamos hoy?</div>
               <p className="text-xs text-mist-400 leading-relaxed">
-                Cada chat conserva su propio modelo de IA y puede agruparse en proyectos. Si necesitas que el modelo lea tus carpetas, autorízalas en Poma Guardian.
+                Cada chat conserva su propio modelo de IA y puede agruparse en proyectos. Las respuestas aparecen completas al finalizar, y cada proceso o investigación se registra en <strong>Actividad</strong> e <strong>Historial</strong>.
               </p>
             </div>
           )}
@@ -1002,10 +1062,10 @@ export function ChatView() {
             );
           })}
 
-          {/* Persistent working indicator + live timer */}
+          {/* Persistent working indicator + live timer (NO partial text displayed until finalized) */}
           {isStreaming && activeGen && (
             <div className="flex flex-col items-start">
-              <div className="max-w-[85%] rounded-xl bg-obsidian-950/80 border border-emerald-500/30 px-4 py-3 space-y-2">
+              <div className="max-w-[85%] rounded-xl bg-obsidian-950/80 border border-emerald-500/30 px-4 py-3 space-y-1.5">
                 <div className="flex items-center gap-2 text-2xs text-emerald-300">
                   <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
                   <span className="font-medium">
@@ -1016,14 +1076,26 @@ export function ChatView() {
                     {formatElapsed(nowTick - activeGen.startedAt)}
                   </span>
                 </div>
-                {activeGen.text ? (
-                  <MarkdownView content={activeGen.text} />
-                ) : (
-                  <span className="text-xs text-mist-400">Procesando respuesta local...</span>
-                )}
+                <div className="text-xs text-mist-400">
+                  {activeGen.stage || "Generando respuesta..."} (el texto aparecerá completo al finalizar)
+                </div>
               </div>
             </div>
           )}
+        </div>
+
+        {/* Floating scroll-to-bottom button */}
+        {!isAtBottom && (
+          <button
+            type="button"
+            onClick={() => scrollToBottom("smooth")}
+            className="absolute bottom-4 right-5 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-obsidian-900/95 px-3 py-1.5 text-xs font-medium text-emerald-300 shadow-lg hover:bg-forest-900 transition-colors"
+            title="Bajar al final de la conversación"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            Ir abajo
+          </button>
+        )}
         </div>
 
         {/* Composer */}
@@ -1066,6 +1138,16 @@ export function ChatView() {
           </div>
         </div>
       </div>
+
+      {/* Per-chat Activity Drawer */}
+      <ChatActivityDrawer
+        open={showActivity && Boolean(activeId)}
+        onClose={() => setShowActivity(false)}
+        events={activityEvents}
+        onRefresh={() => {
+          if (activeId) void loadActivity(activeId);
+        }}
+      />
     </div>
   );
 }

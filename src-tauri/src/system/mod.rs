@@ -409,6 +409,7 @@ fn query_cpu_and_ram_temperatures() -> (Option<f32>, Option<f32>) {
         .map(|c| c.temperature())
         .filter(|t| *t > 5.0 && *t < 130.0);
 
+    #[allow(unused_mut)]
     let mut ram_temp = components
         .iter()
         .find(|c| {
@@ -468,24 +469,36 @@ fn parse_temp_value_str(raw: &str) -> Option<f32> {
     }
 }
 
-fn walk_lhm_json(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalSensorInfo {
+    pub hardware: String,
+    pub name: String,
+    pub value_c: f32,
+    pub kind: String, // "cpu" | "ram" | "other"
+}
+
+fn walk_lhm_json_full(
     node: &serde_json::Value,
     hw_kind: Option<&str>,
+    hw_name: &str,
     in_temps: bool,
     best_cpu: &mut Option<(u8, f32)>,
-    best_ram: &mut Option<f32>,
+    best_ram: &mut Option<(u8, f32)>,
+    sensors: &mut Option<&mut Vec<ThermalSensorInfo>>,
 ) {
     let text = node.get("Text").and_then(|v| v.as_str()).unwrap_or("");
     let image = node.get("ImageURL").and_then(|v| v.as_str()).unwrap_or("");
     let lower = text.to_lowercase();
     let img_lower = image.to_lowercase();
 
-    let next_hw = if img_lower.contains("cpu") {
-        Some("cpu")
-    } else if img_lower.contains("ram") {
-        Some("ram")
+    let (next_hw, next_hw_name) = if img_lower.contains("cpu") {
+        (Some("cpu"), text)
+    } else if img_lower.contains("ram") || img_lower.contains("memory") || img_lower.contains("dimm") {
+        (Some("ram"), text)
+    } else if img_lower.contains("mainboard") || img_lower.contains("chip") {
+        (Some("board"), text)
     } else {
-        hw_kind
+        (hw_kind, hw_name)
     };
 
     let next_in_temps = in_temps || lower == "temperatures" || lower.contains("temperat");
@@ -493,34 +506,54 @@ fn walk_lhm_json(
     if next_in_temps {
         if let Some(val_str) = node.get("Value").and_then(|v| v.as_str()) {
             if let Some(temp) = parse_temp_value_str(val_str) {
-                match next_hw {
-                    Some("cpu") => {
-                        let prio = if lower.contains("package") || lower.contains("tctl") || lower.contains("tdie") {
-                            3
-                        } else if lower.contains("average") || lower.contains("max") || lower.contains("core") {
-                            2
-                        } else {
-                            1
-                        };
-                        if best_cpu.map(|(p, _)| prio > p).unwrap_or(true) {
-                            *best_cpu = Some((prio, temp));
-                        }
+                let is_ram_label = lower.contains("dimm")
+                    || lower.contains("ddr")
+                    || lower.contains("dram")
+                    || lower.contains("spd")
+                    || lower.contains("memory")
+                    || lower.contains("ram")
+                    || lower.contains("ts0")
+                    || lower.contains("ts1");
+                let is_cpu_label = lower.contains("cpu")
+                    || lower.contains("package")
+                    || lower.contains("tctl")
+                    || lower.contains("tdie");
+
+                let mut matched_kind = "other";
+                if next_hw == Some("ram") || is_ram_label {
+                    matched_kind = "ram";
+                    let prio = if lower.contains("dimm") || lower.contains("spd") || lower.contains("ts0") || lower.contains("ts1") {
+                        3
+                    } else if lower.contains("ddr") || lower.contains("dram") {
+                        2
+                    } else {
+                        1
+                    };
+                    if best_ram.map(|(p, _)| prio > p).unwrap_or(true) {
+                        *best_ram = Some((prio, temp));
                     }
-                    Some("ram") => {
-                        if best_ram.is_none() {
-                            *best_ram = Some(temp);
-                        }
+                } else if next_hw == Some("cpu") || is_cpu_label {
+                    matched_kind = "cpu";
+                    let prio = if lower.contains("package") || lower.contains("tctl") || lower.contains("tdie") {
+                        3
+                    } else if lower.contains("average") || lower.contains("max") || lower.contains("core") {
+                        2
+                    } else {
+                        1
+                    };
+                    if best_cpu.map(|(p, _)| prio > p).unwrap_or(true) {
+                        *best_cpu = Some((prio, temp));
                     }
-                    _ => {
-                        if lower.contains("dimm") || lower.contains("ddr") || lower.contains("spd") {
-                            if best_ram.is_none() {
-                                *best_ram = Some(temp);
-                            }
-                        } else if lower.contains("cpu") || lower.contains("tctl") || lower.contains("package") {
-                            if best_cpu.is_none() {
-                                *best_cpu = Some((2, temp));
-                            }
-                        }
+                }
+
+                if let Some(list) = sensors.as_deref_mut() {
+                    if !text.trim().is_empty() && !lower.contains("temperat") {
+                        list.push(ThermalSensorInfo {
+                            hardware: next_hw_name.to_string(),
+                            name: text.to_string(),
+                            value_c: temp,
+                            kind: matched_kind.to_string(),
+                        });
                     }
                 }
             }
@@ -529,42 +562,121 @@ fn walk_lhm_json(
 
     if let Some(children) = node.get("Children").and_then(|v| v.as_array()) {
         for child in children {
-            walk_lhm_json(child, next_hw, next_in_temps, best_cpu, best_ram);
+            walk_lhm_json_full(child, next_hw, next_hw_name, next_in_temps, best_cpu, best_ram, sensors);
         }
     }
 }
 
+fn walk_lhm_json(
+    node: &serde_json::Value,
+    hw_kind: Option<&str>,
+    in_temps: bool,
+    best_cpu: &mut Option<(u8, f32)>,
+    best_ram: &mut Option<f32>,
+) {
+    let mut ram_pair = best_ram.map(|v| (1u8, v));
+    let mut none_sensors: Option<&mut Vec<ThermalSensorInfo>> = None;
+    walk_lhm_json_full(node, hw_kind, "", in_temps, best_cpu, &mut ram_pair, &mut none_sensors);
+    *best_ram = ram_pair.map(|(_, v)| v);
+}
+
 #[cfg(target_os = "windows")]
-fn query_lhm_http_json() -> (Option<f32>, Option<f32>) {
+fn read_lhm_listener_port() -> u16 {
+    if let Some(exe) = find_lhm_exe(None) {
+        if let Some(dir) = std::path::Path::new(&exe).parent() {
+            let cfg = dir.join("LibreHardwareMonitor.config");
+            if let Ok(xml) = std::fs::read_to_string(&cfg) {
+                let needle = "key=\"listenerPort\"";
+                if let Some(pos) = xml.find(needle) {
+                    if let Some(val_pos) = xml[pos..].find("value=\"") {
+                        let start = pos + val_pos + 7;
+                        if let Some(end) = xml[start..].find('"') {
+                            if let Ok(port) = xml[start..start + end].trim().parse::<u16>() {
+                                return port;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    8085
+}
+
+#[cfg(target_os = "windows")]
+fn query_lhm_http_json_detailed() -> (bool, Option<f32>, Option<f32>, Vec<ThermalSensorInfo>) {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
-    let addr: SocketAddr = "127.0.0.1:8085".parse().unwrap();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) else {
-        return (None, None);
+    let port = read_lhm_listener_port();
+    let addr: SocketAddr = match format!("127.0.0.1:{port}").parse() {
+        Ok(a) => a,
+        Err(_) => return (false, None, None, Vec::new()),
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(220)) else {
+        return (false, None, None, Vec::new());
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(550)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let req = b"GET /data.json HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    if stream.write_all(req).is_err() {
-        return (None, None);
+    let req = format!("GET /data.json HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return (false, None, None, Vec::new());
     }
     let mut raw = Vec::new();
     if stream.read_to_end(&mut raw).is_err() {
-        return (None, None);
+        return (false, None, None, Vec::new());
     }
     let text = String::from_utf8_lossy(&raw);
     let Some((_, body)) = text.split_once("\r\n\r\n") else {
-        return (None, None);
+        return (false, None, None, Vec::new());
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
-        return (None, None);
+        return (false, None, None, Vec::new());
     };
     let mut best_cpu: Option<(u8, f32)> = None;
-    let mut best_ram: Option<f32> = None;
-    walk_lhm_json(&json, None, false, &mut best_cpu, &mut best_ram);
-    (best_cpu.map(|(_, t)| t), best_ram)
+    let mut best_ram: Option<(u8, f32)> = None;
+    let mut list = Vec::new();
+    let mut list_opt = Some(&mut list);
+    walk_lhm_json_full(&json, None, "", false, &mut best_cpu, &mut best_ram, &mut list_opt);
+    (true, best_cpu.map(|(_, t)| t), best_ram.map(|(_, t)| t), list)
+}
+
+pub fn get_thermal_diagnostics() -> Vec<ThermalSensorInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        let (_, _, _, sensors) = query_lhm_http_json_detailed();
+        return sensors;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        let components = Components::new_with_refreshed_list();
+        for c in components.iter() {
+            let t = c.temperature();
+            if t > 5.0 && t < 130.0 {
+                let l = c.label().to_lowercase();
+                let kind = if l.contains("ram") || l.contains("dimm") || l.contains("ddr") {
+                    "ram"
+                } else if l.contains("cpu") || l.contains("core") || l.contains("tctl") || l.contains("package") {
+                    "cpu"
+                } else {
+                    "other"
+                };
+                out.push(ThermalSensorInfo {
+                    hardware: "sysinfo".into(),
+                    name: c.label().to_string(),
+                    value_c: (t * 10.0).round() / 10.0,
+                    kind: kind.into(),
+                });
+            }
+        }
+        return out;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Vec::new()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -575,17 +687,23 @@ fn query_windows_cpu_and_ram_temps_c() -> (Option<f32>, Option<f32>) {
     let cache = WIN_THERMAL_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, vals)) = *guard {
-            if ts.elapsed() < Duration::from_secs(4) {
+            let ttl = if vals.0.is_none() && vals.1.is_none() {
+                Duration::from_millis(600)
+            } else {
+                Duration::from_secs(3)
+            };
+            if ts.elapsed() < ttl {
                 return vals;
             }
         }
     }
 
     // Fast path 1: LibreHardwareMonitor built-in local JSON server (instant, zero PowerShell!)
-    let (mut cpu_temp, mut ram_temp) = query_lhm_http_json();
+    let (lhm_http_ok, mut cpu_temp, mut ram_temp, _) = query_lhm_http_json_detailed();
 
-    // Path 2: WMI namespaces (both Get-CimInstance & Get-WmiObject with backslash namespace) + ACPI fallback
-    if cpu_temp.is_none() || ram_temp.is_none() {
+    // Path 2: WMI namespaces ONLY if LHM HTTP was not reachable (avoids slow PowerShell every cycle
+    // when LHM is already answering cleanly and the RAM module simply lacks a physical TSOD sensor).
+    if !lhm_http_ok && (cpu_temp.is_none() || ram_temp.is_none()) {
         let ps = r#"
           $cpu = $null; $ram = $null;
           foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
@@ -599,7 +717,7 @@ fn query_windows_cpu_and_ram_temps_c() -> (Option<f32>, Option<f32>) {
                 $cpuPick = $temps | Where-Object { ($_.Identifier -match 'cpu' -or $_.Name -match 'CPU|Package|Tctl|Tdie') -and $_.Name -match 'Package|Tctl|Tdie|Average|Max' } | Select-Object -First 1;
                 if (-not $cpuPick) { $cpuPick = $temps | Where-Object { $_.Identifier -match 'cpu' -or $_.Name -match 'CPU|Core' } | Select-Object -First 1; }
                 if ($cpuPick) { $cpu = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', [double]$cpuPick.Value) }
-                $ramPick = $temps | Where-Object { $_.Identifier -match 'ram|memory|dimm' -or $_.Name -match 'DIMM|RAM|Memory|SPD|DDR' } | Select-Object -First 1;
+                $ramPick = $temps | Where-Object { $_.Identifier -match 'ram|memory|dimm' -or $_.Name -match 'DIMM|RAM|Memory|SPD|DDR|DRAM|TS0|TS1' } | Select-Object -First 1;
                 if ($ramPick) { $ram = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', [double]$ramPick.Value) }
                 if ($cpu -or $ram) { break }
               }
@@ -646,8 +764,10 @@ fn query_windows_cpu_and_ram_temps_c() -> (Option<f32>, Option<f32>) {
     }
 
     let result = (cpu_temp, ram_temp);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), result));
+    if result.0.is_some() || result.1.is_some() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), result));
+        }
     }
     result
 }
@@ -939,6 +1059,9 @@ fn ensure_lhm_background_config(exe_path: &str) {
     updated = upsert_lhm_config_key(&updated, "minTrayMenuItem", "true");
     updated = upsert_lhm_config_key(&updated, "runWebServerMenuItem", "true");
     updated = upsert_lhm_config_key(&updated, "listenerPort", "8085");
+    updated = upsert_lhm_config_key(&updated, "cpuMenuItem", "true");
+    updated = upsert_lhm_config_key(&updated, "ramMenuItem", "true");
+    updated = upsert_lhm_config_key(&updated, "mainboardMenuItem", "true");
     let _ = std::fs::write(&cfg_path, updated);
 }
 
@@ -1070,5 +1193,54 @@ mod tests {
         walk_lhm_json(&sample, None, false, &mut best_cpu, &mut best_ram);
         assert_eq!(best_cpu.map(|(_, t)| t), Some(54.6));
         assert_eq!(best_ram, Some(38.2));
+    }
+
+    #[test]
+    fn test_walk_lhm_json_full_detects_superio_ram_and_lists_sensors() {
+        let sample = serde_json::json!({
+            "Children": [{
+                "Text": "MY-PC",
+                "Children": [
+                    {
+                        "Text": "Intel Core i7",
+                        "ImageURL": "images_icon/cpu.png",
+                        "Children": [{
+                            "Text": "Temperatures",
+                            "Children": [
+                                { "Text": "CPU Package", "Value": "61.0 °C" }
+                            ]
+                        }]
+                    },
+                    {
+                        "Text": "ITE IT8688E",
+                        "ImageURL": "images_icon/mainboard.png",
+                        "Children": [{
+                            "Text": "Temperatures",
+                            "Children": [
+                                { "Text": "DDR4 TS0", "Value": "41,5 °C" }
+                            ]
+                        }]
+                    }
+                ]
+            }]
+        });
+        let mut best_cpu = None;
+        let mut best_ram = None;
+        let mut sensors = Vec::new();
+        let mut sensors_opt = Some(&mut sensors);
+        walk_lhm_json_full(
+            &sample,
+            None,
+            "Root",
+            false,
+            &mut best_cpu,
+            &mut best_ram,
+            &mut sensors_opt,
+        );
+        assert_eq!(best_cpu.map(|(_, t)| t), Some(61.0));
+        assert_eq!(best_ram.map(|(_, t)| t), Some(41.5));
+        assert_eq!(sensors.len(), 2);
+        assert!(sensors.iter().any(|s| s.kind == "cpu" && s.name == "CPU Package"));
+        assert!(sensors.iter().any(|s| s.kind == "ram" && s.name == "DDR4 TS0"));
     }
 }

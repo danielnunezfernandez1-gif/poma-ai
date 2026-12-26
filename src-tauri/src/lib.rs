@@ -1,4 +1,5 @@
 pub mod automations;
+pub mod browser;
 pub mod chat;
 pub mod commands;
 pub mod db;
@@ -9,13 +10,17 @@ pub mod optimizer;
 pub mod providers;
 pub mod system;
 pub mod updater;
+pub mod vigilance;
+pub mod web;
 
 use automations::AutomationsService;
+use browser::BrowserService;
 use chat::ChatService;
 use commands::AppState;
 use db::Database;
 use files::FilesService;
 use guardian::GuardianEngine;
+use providers::ollama::OllamaProvider;
 use providers::registry::ProviderRegistry;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,13 +28,84 @@ use std::time::{Duration, Instant};
 use system::{evaluate_alerts, AlertThresholds, SystemMonitor};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
+use vigilance::VigilanceService;
+
+/// Synchronizes all enabled `hotkey:<combo>` automations with the OS global shortcut manager.
+/// Returns a list of shortcuts that could not be registered (e.g. reserved by OS) without crashing.
+pub fn sync_global_hotkeys(app: &AppHandle, db: &Arc<Database>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let _ = app.global_shortcut().unregister_all();
+
+    let Ok(defs) = db.list_automations() else {
+        return warnings;
+    };
+
+    for def in defs.into_iter().filter(|d| d.enabled) {
+        let Some(raw_combo) = def.trigger_spec.trim().strip_prefix("hotkey:") else {
+            continue;
+        };
+        let norm = automations::normalize_hotkey_combo(raw_combo);
+        if norm.is_empty() {
+            continue;
+        }
+        let app_clone = app.clone();
+        let def_id = def.id.clone();
+        let def_name = def.name.clone();
+        let res = app.global_shortcut().on_shortcut(norm.as_str(), move |_app, _sc, event| {
+            if event.state == ShortcutState::Pressed {
+                let handle = app_clone.clone();
+                let id = def_id.clone();
+                let name = def_name.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    match state.automations.run_automation(Some(&handle), &id).await {
+                        Ok(run_res) => {
+                            let _ = handle.emit("poma://automation-ran", &run_res);
+                        }
+                        Err(e) => {
+                            let _ = handle.emit(
+                                "poma://automation-ran",
+                                &serde_json::json!({
+                                    "automation_id": id,
+                                    "name": name,
+                                    "ok": false,
+                                    "summary": format!("Error: {e}"),
+                                    "step_outputs": [],
+                                }),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        if let Err(e) = res {
+            warnings.push(format!("{norm}: {e}"));
+        }
+    }
+    warnings
+}
+
+async fn stop_auxiliary_processes() {
+    let _ = OllamaProvider::stop_local_service().await;
+    let _ = tokio::task::spawn_blocking(system::stop_lhm_service).await;
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Must be registered FIRST so reopening Poma AI focuses the existing single process.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -54,13 +130,17 @@ pub fn run() {
             );
             let registry = Arc::new(ProviderRegistry::new(db.clone()));
             let files = Arc::new(FilesService::new(db.clone(), guardian.clone()));
-            let chat = Arc::new(ChatService::new(
+            let browser = Arc::new(BrowserService::new());
+            let chat = Arc::new(ChatService::with_browser(
                 db.clone(),
                 registry.clone(),
                 guardian.clone(),
                 files.clone(),
+                browser.clone(),
+                app_data_dir.clone(),
             ));
             let system = Arc::new(SystemMonitor::new());
+            let vigilance = Arc::new(VigilanceService::new());
             let automations = Arc::new(AutomationsService::new(
                 db.clone(),
                 guardian.clone(),
@@ -87,12 +167,31 @@ pub fn run() {
                         .on_menu_event(|app_handle, event| match event.id.as_ref() {
                             "tray_open" => {
                                 if let Some(w) = app_handle.get_webview_window("main") {
+                                    let _ = w.unminimize();
                                     let _ = w.show();
                                     let _ = w.set_focus();
                                 }
                             }
                             "tray_quit" => {
-                                app_handle.exit(0);
+                                let state = app_handle.state::<AppState>();
+                                state.chat.cancel_all_generations();
+                                state.browser.close_all_sessions();
+                                let close_all = state
+                                    .db
+                                    .get_setting("close_all_processes_on_exit")
+                                    .ok()
+                                    .flatten()
+                                    .map(|v| v == "true")
+                                    .unwrap_or(false);
+                                if close_all {
+                                    let handle = app_handle.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        stop_auxiliary_processes().await;
+                                        handle.exit(0);
+                                    });
+                                } else {
+                                    app_handle.exit(0);
+                                }
                             }
                             _ => {}
                         })
@@ -104,6 +203,7 @@ pub fn run() {
                             } = event
                             {
                                 if let Some(w) = tray.app_handle().get_webview_window("main") {
+                                    let _ = w.unminimize();
                                     let _ = w.show();
                                     let _ = w.set_focus();
                                 }
@@ -116,18 +216,18 @@ pub fn run() {
                 }
             }
 
-            // Spawn low-resource Poma Vigilance + Poma Auto scheduler
-            let bg_app = app.handle().clone();
-            let bg_db = db.clone();
-            let bg_sys = system.clone();
-            let bg_auto = automations.clone();
+            // Register saved global shortcuts for Poma Auto
+            let _ = sync_global_hotkeys(app.handle(), &db);
+
+            // 1) Low-resource Poma Vigilance loop (monitors + persists samples/spikes + pattern alerts)
+            let vig_app = app.handle().clone();
+            let vig_db = db.clone();
+            let vig_sys = system.clone();
+            let vig_svc = vigilance.clone();
             tauri::async_runtime::spawn(async move {
                 let mut last_notified: HashMap<String, Instant> = HashMap::new();
-                let mut last_auto_run: HashMap<String, Instant> = HashMap::new();
-                let mut last_daily_key: HashMap<String, String> = HashMap::new();
-
                 loop {
-                    let settings = bg_db.get_all_settings().unwrap_or_default();
+                    let settings = vig_db.get_all_settings().unwrap_or_default();
                     let vigilance_enabled = settings
                         .get("background_monitoring_enabled")
                         .map(|v| v == "true")
@@ -139,7 +239,7 @@ pub fn run() {
                         .clamp(5_000, 120_000);
 
                     if vigilance_enabled {
-                        let sys_clone = bg_sys.clone();
+                        let sys_clone = vig_sys.clone();
                         let snap_res =
                             tokio::task::spawn_blocking(move || sys_clone.snapshot(false, false))
                                 .await;
@@ -147,7 +247,28 @@ pub fn run() {
                         if let Ok(snap) = snap_res {
                             let thresholds = AlertThresholds::from_settings(&settings);
                             let alerts = evaluate_alerts(&snap, &thresholds);
-                            let _ = bg_app.emit("poma://system-alerts", &alerts);
+                            let _ = vig_app.emit("poma://system-alerts", &alerts);
+
+                            // Record compact sample & detect spikes (captures Top 5 procs only on spike!)
+                            let db_spike = vig_db.clone();
+                            let sys_spike = vig_sys.clone();
+                            let svc_spike = vig_svc.clone();
+                            let snap_spike = snap.clone();
+                            let thr_spike = thresholds.clone();
+                            if let Ok(spikes) = tokio::task::spawn_blocking(move || {
+                                svc_spike.record_sample_and_detect_spikes(
+                                    &db_spike,
+                                    &sys_spike,
+                                    &snap_spike,
+                                    &thr_spike,
+                                )
+                            })
+                            .await
+                            {
+                                if !spikes.is_empty() {
+                                    let _ = vig_app.emit("poma://vigilance-spike", &spikes);
+                                }
+                            }
 
                             // OS notifications belong strictly to Poma Vigilance
                             let now = Instant::now();
@@ -159,7 +280,7 @@ pub fn run() {
                                     .unwrap_or(true);
                                 if cooled_down {
                                     last_notified.insert(key, now);
-                                    let _ = bg_app
+                                    let _ = vig_app
                                         .notification()
                                         .builder()
                                         .title(&format!("Poma Vigilance · {}", alert.title))
@@ -173,7 +294,7 @@ pub fn run() {
                                         .get("vigilance_sound_path")
                                         .filter(|s| !s.is_empty())
                                         .cloned();
-                                    let _ = bg_app.emit(
+                                    let _ = vig_app.emit(
                                         "poma://play-sound",
                                         serde_json::json!({
                                             "mode": sound_mode,
@@ -182,56 +303,89 @@ pub fn run() {
                                     );
                                 }
                             }
-
-                            // Evaluate active Poma Auto triggers (interval, daily HH:MM, custom threshold)
-                            if let Ok(defs) = bg_db.list_automations() {
-                                let local_now = chrono::Local::now();
-                                let hhmm = local_now.format("%H:%M").to_string();
-                                let today_key = local_now.format("%Y-%m-%d:%H:%M").to_string();
-
-                                for def in defs.into_iter().filter(|d| d.enabled) {
-                                    let spec = def.trigger_spec.trim().to_lowercase();
-                                    let should_run = if let Some(mins_str) = spec.strip_prefix("interval:") {
-                                        let mins = mins_str.trim().parse::<u64>().unwrap_or(60).max(1);
-                                        if !last_auto_run.contains_key(&def.id) {
-                                            last_auto_run.insert(def.id.clone(), now);
-                                            false
-                                        } else {
-                                            last_auto_run
-                                                .get(&def.id)
-                                                .map(|t| now.duration_since(*t) >= Duration::from_secs(mins * 60))
-                                                .unwrap_or(false)
-                                        }
-                                    } else if let Some(target_hhmm) = spec.strip_prefix("daily:") {
-                                        target_hhmm.trim() == hhmm
-                                            && last_daily_key.get(&def.id).map(|k| k != &today_key).unwrap_or(true)
-                                    } else if spec.starts_with("threshold:") {
-                                        crate::automations::matches_threshold_spec(&spec, &snap)
-                                            && last_auto_run
-                                                .get(&def.id)
-                                                .map(|t| now.duration_since(*t) >= Duration::from_secs(300))
-                                                .unwrap_or(true)
-                                    } else {
-                                        false
-                                    };
-
-                                    if should_run {
-                                        last_auto_run.insert(def.id.clone(), now);
-                                        if spec.starts_with("daily:") {
-                                            last_daily_key.insert(def.id.clone(), today_key.clone());
-                                        }
-                                        if let Ok(res) = bg_auto.run_automation(Some(&bg_app), &def.id).await {
-                                            let _ = bg_app.emit("poma://automation-ran", &res);
-                                        }
-                                    }
-                                }
-                            }
                         }
-
                         tokio::time::sleep(Duration::from_millis(interval_ms)).await;
                     } else {
                         tokio::time::sleep(Duration::from_secs(10)).await;
                     }
+                }
+            });
+
+            // 2) Independent Poma Auto scheduler (works whether Poma Vigilance is on OR off!)
+            let auto_app = app.handle().clone();
+            let auto_db = db.clone();
+            let auto_sys = system.clone();
+            let auto_svc = automations.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_auto_run: HashMap<String, Instant> = HashMap::new();
+                let mut last_slot_key: HashMap<String, String> = HashMap::new();
+
+                loop {
+                    if let Ok(defs) = auto_db.list_automations() {
+                        let enabled_defs: Vec<_> = defs.into_iter().filter(|d| d.enabled).collect();
+                        if !enabled_defs.is_empty() {
+                            let needs_snap = enabled_defs
+                                .iter()
+                                .any(|d| d.trigger_spec.trim().to_lowercase().starts_with("threshold:"));
+                            let maybe_snap = if needs_snap {
+                                let s = auto_sys.clone();
+                                tokio::task::spawn_blocking(move || s.snapshot(false, false))
+                                    .await
+                                    .ok()
+                            } else {
+                                None
+                            };
+
+                            let now = Instant::now();
+                            let local_now = chrono::Local::now();
+                            let hhmm = local_now.format("%H:%M").to_string();
+                            let slot_key = local_now.format("%Y-%m-%d:%H:%M").to_string();
+
+                            for def in enabled_defs {
+                                let spec = def.trigger_spec.trim().to_lowercase();
+                                let should_run = if let Some(mins_str) = spec.strip_prefix("interval:") {
+                                    let mins = mins_str.trim().parse::<u64>().unwrap_or(60).max(1);
+                                    if !last_auto_run.contains_key(&def.id) {
+                                        last_auto_run.insert(def.id.clone(), now);
+                                        false
+                                    } else {
+                                        last_auto_run
+                                            .get(&def.id)
+                                            .map(|t| now.duration_since(*t) >= Duration::from_secs(mins * 60))
+                                            .unwrap_or(false)
+                                    }
+                                } else if let Some(target_hhmm) = spec.strip_prefix("daily:") {
+                                    target_hhmm.trim() == hhmm
+                                        && last_slot_key.get(&def.id).map(|k| k != &slot_key).unwrap_or(true)
+                                } else if spec.starts_with("schedule:") {
+                                    automations::matches_schedule_spec(&spec, &local_now)
+                                        && last_slot_key.get(&def.id).map(|k| k != &slot_key).unwrap_or(true)
+                                } else if spec.starts_with("threshold:") {
+                                    maybe_snap
+                                        .as_ref()
+                                        .map(|s| automations::matches_threshold_spec(&spec, s))
+                                        .unwrap_or(false)
+                                        && last_auto_run
+                                            .get(&def.id)
+                                            .map(|t| now.duration_since(*t) >= Duration::from_secs(300))
+                                            .unwrap_or(true)
+                                } else {
+                                    false
+                                };
+
+                                if should_run {
+                                    last_auto_run.insert(def.id.clone(), now);
+                                    if spec.starts_with("daily:") || spec.starts_with("schedule:") {
+                                        last_slot_key.insert(def.id.clone(), slot_key.clone());
+                                    }
+                                    if let Ok(res) = auto_svc.run_automation(Some(&auto_app), &def.id).await {
+                                        let _ = auto_app.emit("poma://automation-ran", &res);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
                 }
             });
 
@@ -244,6 +398,8 @@ pub fn run() {
                 chat,
                 files,
                 system,
+                vigilance,
+                browser,
                 automations,
                 ollama_pulls,
                 app_data_dir,
@@ -253,16 +409,43 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let minimize = state
+                let vigilance_on = state
                     .db
-                    .get_setting("minimize_to_tray")
+                    .get_setting("background_monitoring_enabled")
                     .ok()
                     .flatten()
                     .map(|v| v == "true")
                     .unwrap_or(false);
-                if minimize {
+                let close_all = state
+                    .db
+                    .get_setting("close_all_processes_on_exit")
+                    .ok()
+                    .flatten()
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
+
+                state.chat.cancel_all_generations();
+                state.browser.close_all_sessions();
+
+                if vigilance_on {
+                    // Keep ONLY the single Poma Vigilance background process alive
                     api.prevent_close();
                     let _ = window.hide();
+                    if close_all {
+                        tauri::async_runtime::spawn(async move {
+                            stop_auxiliary_processes().await;
+                        });
+                    }
+                } else if close_all {
+                    // Stop Ollama + LHM before terminating Poma AI completely
+                    api.prevent_close();
+                    let handle = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        stop_auxiliary_processes().await;
+                        handle.exit(0);
+                    });
+                } else {
+                    window.app_handle().exit(0);
                 }
             }
         })
@@ -282,6 +465,7 @@ pub fn run() {
             commands::pause_ollama_pull,
             commands::cancel_ollama_pull,
             commands::delete_ollama_model,
+            commands::search_ollama_library,
             commands::list_projects,
             commands::create_project,
             commands::rename_project,
@@ -300,6 +484,8 @@ pub fn run() {
             commands::delete_conversation,
             commands::cancel_chat_generation,
             commands::send_chat_message,
+            commands::list_chat_activity,
+            commands::list_recent_chat_activity,
             commands::list_folder_access_requests,
             commands::resolve_folder_access_request,
             commands::list_authorized_folders,
@@ -332,10 +518,13 @@ pub fn run() {
             commands::restore_backup,
             commands::get_system_snapshot,
             commands::evaluate_system_alerts,
+            commands::get_thermal_diagnostics,
             commands::get_lhm_status,
             commands::start_lhm_service,
             commands::stop_lhm_service,
             commands::pick_lhm_exe_dialog,
+            commands::get_vigilance_report,
+            commands::clear_vigilance_history,
             commands::run_optimizer_analysis,
             commands::request_optimizer_fix,
             commands::execute_optimizer_fix,
@@ -346,6 +535,22 @@ pub fn run() {
             commands::toggle_automation,
             commands::delete_automation,
             commands::run_automation_now,
+            commands::check_hotkey_conflicts,
+            commands::sync_automation_hotkeys,
+            commands::web_search_command,
+            commands::discover_browser_profiles,
+            commands::list_authorized_browser_profiles,
+            commands::authorize_browser_profile,
+            commands::remove_authorized_browser_profile,
+            commands::list_browser_access_requests,
+            commands::resolve_browser_access_request,
+            commands::get_browser_bridge_status,
+            commands::list_browser_extensions,
+            commands::analyze_browser_profile,
+            commands::clean_browser_profile_caches,
+            commands::get_extension_store_search_url,
+            commands::execute_browser_action,
+            commands::close_managed_browser_sessions,
             commands::pick_folder_dialog,
             commands::pick_mp3_file_dialog,
             commands::import_notification_sound,

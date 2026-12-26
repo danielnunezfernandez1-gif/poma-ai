@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { font-family: system-ui, sans-serif; width: 260px; margin: 0; padding: 14px; background: #070d0b; color: #e8f5ef; }
+      h1 { font-size: 14px; margin: 0 0 6px; color: #34d399; }
+      p { font-size: 11px; line-height: 1.45; color: #a7c4b8; margin: 0 0 10px; }
+      input { width: 100%; box-sizing: border-box; padding: 7px; border-radius: 6px; border: 1px solid #1e4d3a; background: #0c1713; color: #e8f5ef; font-family: monospace; font-size: 11px; margin-bottom: 8px; }
+      button { width: 100%; padding: 7px; border: 0; border-radius: 6px; background: #10b981; color: #04100b; font-weight: 600; font-size: 12px; cursor: pointer; }
+      #status { margin-top: 8px; font-size: 11px; color: #6ee7b7; }
+    </style>
+  </head>
+  <body>
+    <h1>Poma Browser Bridge</h1>
+    <p>Introduce el código de emparejamiento mostrado en <strong>Poma Guardian → Navegadores</strong> para vincular este perfil.</p>
+    <input id="token" placeholder="Código de emparejamiento" />
+    <button id="save">Vincular perfil</button>
+    <div id="status"></div>
+    <script>
+      const statusEl = document.getElementById("status");
+      chrome.runtime.sendMessage({ type: "GET_STATUS" }, (res) => {
+        if (res?.paired) statusEl.textContent = "Emparejado con Poma AI (puerto " + res.port + ").";
+      });
+      document.getElementById("save").addEventListener("click", () => {
+        const token = document.getElementById("token").value.trim();
+        chrome.runtime.sendMessage({ type: "SAVE_PAIRING", token, port: 17391 }, () => {
+          statusEl.textContent = token ? "Token guardado localmente." : "Vinculación eliminada.";
+        });
+      });
+    </script>
+  </body>
+</html>

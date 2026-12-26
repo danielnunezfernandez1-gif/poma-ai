@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowUpCircle,
   Cpu,
+  Eye,
   History,
   Home,
   MessageSquare,
@@ -19,14 +20,14 @@ interface NavItem {
   icon: typeof Home;
 }
 
-const PRIMARY_ITEMS: NavItem[] = [
+const BASE_ITEMS: NavItem[] = [
   { id: "home", label: "Inicio", icon: Home },
   { id: "chat", label: "Chat", icon: MessageSquare },
   { id: "files", label: "Poma Guardian", icon: ShieldCheck },
   { id: "optimizer", label: "Poma Optimizer", icon: Sparkles },
   { id: "automations", label: "Poma Auto", icon: Workflow },
   { id: "system", label: "Sistema", icon: Activity },
-  { id: "ollama", label: "Proveedor local", icon: Cpu },
+  { id: "ollama", label: "Modelos", icon: Cpu },
   { id: "history", label: "Historial", icon: History },
 ];
 
@@ -38,11 +39,24 @@ export function Sidebar() {
     overview,
     systemAlerts,
     pendingFolderRequests,
+    pendingBrowserRequests,
     activeGenerations,
+    vigilanceEnabled,
   } = useApp();
 
   const hasAlerts = systemAlerts.length > 0;
   const activeGenCount = Object.keys(activeGenerations).length;
+  const guardianPendingTotal = pendingFolderRequests.length + pendingBrowserRequests.length;
+
+  const navItems: NavItem[] = vigilanceEnabled
+    ? [
+        BASE_ITEMS[0],
+        BASE_ITEMS[1],
+        BASE_ITEMS[2],
+        { id: "vigilance", label: "Poma Vigilance", icon: Eye },
+        ...BASE_ITEMS.slice(3),
+      ]
+    : BASE_ITEMS;
 
   return (
     <aside className="flex h-full w-[228px] shrink-0 flex-col border-r border-emerald-500/10 bg-obsidian-900 select-none">
@@ -58,17 +72,17 @@ export function Sidebar() {
             Poma AI
           </div>
           <div className="text-2xs text-mist-400 tracking-wide uppercase">
-            v{overview?.version ?? "0.3.0"} · Control Local
+            v{overview?.version ?? "0.5.0"} · Control Local
           </div>
         </div>
       </div>
 
       {/* Navigation */}
       <nav aria-label="Navegación principal" className="flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5">
-        {PRIMARY_ITEMS.map(({ id, label, icon: Icon }) => {
+        {navItems.map(({ id, label, icon: Icon }) => {
           const active = activeSection === id;
-          const isSystemAlert = id === "system" && hasAlerts;
-          const isGuardianPending = id === "files" && pendingFolderRequests.length > 0;
+          const isSystemAlert = (id === "system" || id === "vigilance") && hasAlerts;
+          const isGuardianPending = id === "files" && guardianPendingTotal > 0;
           const isChatWorking = id === "chat" && activeGenCount > 0;
 
           return (
@@ -108,7 +122,7 @@ export function Sidebar() {
 
               {!isSystemAlert && isGuardianPending && (
                 <span className="ml-auto rounded-full bg-amber-500/20 px-1.5 py-0.5 text-2xs font-semibold text-amber-300 border border-amber-500/40">
-                  {pendingFolderRequests.length}
+                  {guardianPendingTotal}
                 </span>
               )}
 

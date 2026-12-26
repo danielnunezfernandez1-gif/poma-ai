@@ -59,7 +59,7 @@ export function HomeView() {
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             <span className="text-xs font-medium uppercase tracking-wider text-emerald-300">
-              Poma AI v{overview?.version ?? "0.4.0"} · Núcleo activo
+              Poma AI v{overview?.version ?? "0.5.0"} · Núcleo activo
             </span>
           </div>
           <h2 className="text-xl font-semibold tracking-tight text-mist-100">
@@ -116,7 +116,7 @@ export function HomeView() {
       <div className="grid gap-4 md:grid-cols-3">
         <div className="poma-panel p-4 space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-mist-400">Proveedor local</span>
+            <span className="text-xs font-medium text-mist-400">Modelos</span>
             <span
               className={`poma-badge ${
                 ollamaStatus?.reachable

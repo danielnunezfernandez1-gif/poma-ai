@@ -79,7 +79,7 @@ export function VersionView() {
     installUpdate,
   } = useApp();
 
-  const currentVersion = versionInfo?.current_version ?? overview?.version ?? "0.3.3";
+  const currentVersion = versionInfo?.current_version ?? overview?.version ?? "0.5.0";
 
   const releases = useMemo<DisplayRelease[]>(() => {
     const list: DisplayRelease[] = [];

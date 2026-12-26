@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0] — 2026-12-26
+### Investigación web, navegadores bajo permiso, Poma Vigilance avanzado y mejoras clave
+- **Investigación en Internet desde el Chat (`web_search` y `web_fetch`)**: la IA puede buscar información actual y leer páginas públicas HTTP/HTTPS con protección SSRF (bloqueo de redes locales/IPs privadas), etiquetado anti-*prompt injection* y control total desde Poma Guardian.
+- **Permisos y control de navegadores (`Poma Guardian → Navegadores y perfiles`)**: descubre perfiles de Chrome, Edge, Brave y Firefox (solo metadatos, sin leer cookies ni contraseñas), permite conceder permisos granulares por perfil (`Leer`, `Interactuar / Publicar`, `Extensiones`, `Optimizar`) y exige **vista previa con captura de pantalla** antes de ejecutar acciones interactivas. Incluye extensión puente opcional MV3 (`extensions/poma-browser-bridge`) con token de emparejamiento local.
+- **Gestión y optimización de extensiones y cachés de navegador**: lista extensiones instaladas y su tamaño, analiza cachés seguras recuperables sin tocar contraseñas ni sesiones, permite limpiarlas bajo permiso, genera plantillas de extensiones MV3 en carpetas autorizadas y enlaza búsquedas seguras en tiendas oficiales.
+- **Actividad por chat e historial global**: nuevo panel desplegable **Actividad** en cada chat y pestaña **Historial → Actividad e investigaciones** con registro de búsquedas, páginas visitadas, acciones de navegador, extensiones y confirmaciones de Poma Guardian.
+- **Nueva pestaña dinámica «Poma Vigilance» (icono de ojo)**: aparece automáticamente debajo de **Poma Guardian** cuando Poma Vigilance está activado. Incluye historial compacto de picos (Top 5 procesos solo durante el pico), gráficos de tendencia y diagnóstico automático de patrones recurrentes.
+- **Poma Auto con días específicos y atajos globales**: programa reglas en varios días de la semana a una hora exacta (`L M X J V S D`) y asigna combinaciones globales de teclado con **aviso no bloqueante** si entran en conflicto con otra regla o atajo del sistema. El planificador de Poma Auto funciona aunque Poma Vigilance esté desactivado.
+- **Chat corregido — respuesta diferida, scroll libre y parada real**:
+  - La respuesta solo se muestra al finalizar (sin texto parcial parpadeando); los procesos e investigaciones se registran en **Actividad** e **Historial**.
+  - Arreglado el bloqueo de scroll mientras la IA trabaja y añadido botón flotante **Ir abajo**.
+  - Arreglado el botón **Detener** con cancelación inmediata de HTTP/stream en Ollama y aislamiento por `turn_id` para evitar que la generación se reinicie.
+- **Catálogo de modelos ampliado y renombrado a «Modelos»**: la pestaña *Proveedor local* pasa a llamarse **Modelos**, incluye toda la familia **Qwen 3** (`0.6b`, `1.7b`, `4b`, `8b`, `14b`, `30b`, `32b`, `235b`, `coder`, `vl`), Gemma 3, Llama 3.x/4, DeepSeek-R1, Phi-4, Mistral, Codestral, Devstral, GPT-OSS, Granite y modelos de embeddings; buscador tolerante (`"Qwen 3:4b"` encuentra `qwen3:4b`) y botón para buscar en la biblioteca online de Ollama.
+- **LibreHardwareMonitor y temperaturas RAM/CPU mejoradas**: lectura progresiva rápida al iniciar LHM (1 s – 10 s), detección ampliada de sensores térmicos de memoria (`DIMM`/`DDR`/`DRAM`/`SPD`/`TS0`/`TS1` incluso bajo SuperIO/placa base), sin caché negativa prolongada y panel desplegable de sensores reales detectados en **Sistema**.
+- **Instancia única y cierre completo de procesos**: abrir Poma AI de nuevo reutiliza y enfoca la misma ventana sin duplicar procesos. Nueva opción en **Configuración** (*«Al pulsar X, cerrar todos los procesos asociados»*) para cerrar también Ollama y LibreHardwareMonitor, manteniendo solo Poma Vigilance activo en segundo plano cuando está habilitado.
+
 ## [0.4.3] — 2026-12-26
 ### Optimización de rendimiento de herramientas, Ollama y Poma Guardian
 - **Operaciones agrupadas atómicas (`move_files` y `copy_files`)**: mueve o copia 1 o varios archivos (y crea la carpeta destino con `create_destination_dir`) en una sola llamada, una sola validación de seguridad y un único modal de Poma Guardian.

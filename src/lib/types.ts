@@ -2,6 +2,7 @@ export type NavSection =
   | "home"
   | "chat"
   | "files"
+  | "vigilance"
   | "system"
   | "ollama"
   | "optimizer"
@@ -207,6 +208,8 @@ export interface PendingAuthorization {
   approved: boolean;
   folder_ids?: string[];
   allow_session_remember?: boolean;
+  screenshot_base64?: string | null;
+  preview_meta?: Record<string, unknown> | null;
 }
 
 export interface AiWriteRequestEvent {
@@ -506,3 +509,181 @@ export interface UpdateInstallResult {
   requires_restart: boolean;
   message: string;
 }
+
+// --- v0.5.0 Types ---
+export interface ChatStatusEvent {
+  conversation_id: string;
+  turn_id: string;
+  stage: string;
+  model: string;
+}
+
+export interface ChatDoneEvent {
+  conversation_id: string;
+  turn_id: string;
+  message: MessageRecord;
+}
+
+export interface ChatCancelledEvent {
+  conversation_id: string;
+  turn_id?: string | null;
+}
+
+export interface ChatActivityEvent {
+  id: string;
+  conversation_id: string;
+  message_id: string | null;
+  turn_id: string;
+  kind: "tool" | "web_search" | "web_fetch" | "browser_action" | "extension" | "guardian" | "process" | string;
+  title: string;
+  detail: string;
+  target: string | null;
+  status: "running" | "executed" | "pending" | "denied" | "error" | string;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+export interface VigilanceSample {
+  id: number;
+  timestamp: string;
+  cpu_pct: number;
+  cpu_temp: number | null;
+  ram_pct: number;
+  ram_temp: number | null;
+  gpu_pct: number | null;
+  gpu_vram_pct: number | null;
+  gpu_temp: number | null;
+}
+
+export interface VigilanceSpike {
+  id: string;
+  timestamp: string;
+  component: string;
+  metric: string;
+  peak_value: number;
+  baseline_value: number;
+  severity: "info" | "warning" | "critical" | string;
+  top_processes_json: string;
+  summary: string;
+}
+
+export interface VigilancePattern {
+  id: string;
+  kind: string;
+  severity: "info" | "warning" | "critical" | string;
+  title: string;
+  diagnosis: string;
+  evidence: string;
+  recommendation: string;
+}
+
+export interface VigilanceReport {
+  enabled: boolean;
+  sample_count: number;
+  spike_count: number;
+  recent_samples: VigilanceSample[];
+  recent_spikes: VigilanceSpike[];
+  patterns: VigilancePattern[];
+  summary: string;
+}
+
+export interface ThermalSensorInfo {
+  hardware: string;
+  name: string;
+  value_c: number;
+  kind: "cpu" | "ram" | "other" | string;
+}
+
+export interface OnlineCatalogModel {
+  slug: string;
+  name: string;
+  description: string;
+  tags: string[];
+}
+
+export interface HotkeyConflictReport {
+  normalized: string;
+  conflicts: string[];
+}
+
+export interface DiscoveredBrowserProfile {
+  browser_kind: string;
+  browser_name: string;
+  exe_path: string | null;
+  profile_id: string;
+  profile_name: string;
+  profile_path: string;
+  is_managed: boolean;
+}
+
+export interface AuthorizedBrowserProfile {
+  id: string;
+  browser_kind: string;
+  browser_name: string;
+  profile_id: string;
+  profile_name: string;
+  profile_path: string;
+  is_managed: boolean;
+  can_read: boolean;
+  can_interact: boolean;
+  can_extensions: boolean;
+  can_optimize: boolean;
+  created_at: string;
+}
+
+export interface BrowserAccessRequestRecord {
+  id: string;
+  conversation_id: string;
+  browser_kind: string;
+  profile_id: string;
+  profile_name: string;
+  profile_path: string;
+  requested_scopes: string[];
+  reason: string;
+  status: "pending" | "approved" | "denied" | string;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface BrowserExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  permissions: string[];
+  size_bytes: number;
+  path: string;
+}
+
+export interface BrowserOptimizationReport {
+  profile_path: string;
+  cache_bytes: number;
+  code_cache_bytes: number;
+  gpu_cache_bytes: number;
+  service_worker_bytes: number;
+  total_reclaimable_bytes: number;
+  extensions_count: number;
+  heavy_extensions: BrowserExtensionInfo[];
+  recommendations: string[];
+}
+
+export interface BridgeStatus {
+  running: boolean;
+  port: number;
+  pairing_token: string;
+  extension_connected: boolean;
+  extension_dir_hint: string;
+}
+
+export interface BrowserActionRequestEvent {
+  conversation_id: string;
+  turn_id: string;
+  profile_path: string;
+  browser_kind: string;
+  action: string;
+  url: string;
+  selector: string;
+  text: string;
+  auth: PendingAuthorization;
+}
+

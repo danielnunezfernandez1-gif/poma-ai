@@ -1,8 +1,8 @@
-import { Gauge, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
+import { Activity, Gauge, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatBytes, formatDateTime, formatShortError } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { AuditLogEntry, BackupRecord, ChatExecutionTrace } from "../lib/types";
+import type { AuditLogEntry, BackupRecord, ChatActivityEvent, ChatExecutionTrace } from "../lib/types";
 import { useApp } from "../store/appStore";
 
 function parseTrace(raw: string | null): ChatExecutionTrace | null {
@@ -17,19 +17,23 @@ function parseTrace(raw: string | null): ChatExecutionTrace | null {
 export function HistoryView() {
   const { nativeReady, pushToast, refreshOverview } = useApp();
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [activity, setActivity] = useState<ChatActivityEvent[]>([]);
+  const [activityFilter, setActivityFilter] = useState<string>("all");
   const [telemetry, setTelemetry] = useState<AuditLogEntry[]>([]);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
-  const [tab, setTab] = useState<"audit" | "diagnostics" | "backups">("audit");
+  const [tab, setTab] = useState<"audit" | "activity" | "diagnostics" | "backups">("activity");
 
   const load = useCallback(async () => {
     if (!nativeReady) return;
     try {
-      const [a, t, b] = await Promise.all([
+      const [a, act, t, b] = await Promise.all([
         api.listAuditLogs(150),
+        api.listRecentChatActivity(200),
         api.listTelemetryLogs(100),
         api.listBackups(100),
       ]);
       setLogs(a.filter((entry) => entry.tool !== "chat.telemetry"));
+      setActivity(act);
       setTelemetry(t);
       setBackups(b);
     } catch (err) {
@@ -52,10 +56,23 @@ export function HistoryView() {
     }
   };
 
+  const filteredActivity =
+    activityFilter === "all" ? activity : activity.filter((a) => a.kind === activityFilter);
+
   return (
     <div className="space-y-4 max-w-[1400px] mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 rounded-lg border border-emerald-500/15 bg-obsidian-900 p-1">
+          <button
+            type="button"
+            onClick={() => setTab("activity")}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
+              tab === "activity" ? "bg-forest-800 text-emerald-200" : "text-mist-400 hover:text-mist-100"
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            Actividad e investigaciones ({activity.length})
+          </button>
           <button
             type="button"
             onClick={() => setTab("audit")}
@@ -96,7 +113,78 @@ export function HistoryView() {
         </button>
       </div>
 
-      {tab === "audit" ? (
+      {tab === "activity" ? (
+        <div className="poma-panel p-4 space-y-3">
+          <div className="flex flex-wrap gap-1.5 text-2xs">
+            {[
+              ["all", "Todas"],
+              ["web_search", "Búsquedas web"],
+              ["web_fetch", "Páginas leídas"],
+              ["browser_action", "Navegador"],
+              ["extension", "Extensiones"],
+              ["tool", "Archivos / Herramientas"],
+              ["guardian", "Guardian"],
+            ].map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActivityFilter(key)}
+                className={`rounded-full px-2.5 py-1 border ${
+                  activityFilter === key
+                    ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                    : "bg-obsidian-950 text-mist-400 border-emerald-500/10 hover:text-mist-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {filteredActivity.length === 0 ? (
+            <div className="py-10 text-center text-xs text-mist-500">
+              Sin actividad de procesos, búsquedas o páginas registrada en esta categoría.
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-obsidian-850 text-mist-400 border-b border-emerald-500/10">
+                  <tr>
+                    <th className="py-2 px-3 font-medium">Fecha</th>
+                    <th className="py-2 px-3 font-medium">Tipo</th>
+                    <th className="py-2 px-3 font-medium">Estado</th>
+                    <th className="py-2 px-3 font-medium">Detalle / URL / Objetivo</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-emerald-500/5">
+                  {filteredActivity.map((ev) => (
+                    <tr key={ev.id} className="hover:bg-obsidian-800/40">
+                      <td className="py-2 px-3 font-mono text-2xs text-mist-400 whitespace-nowrap">
+                        {formatDateTime(ev.created_at)}
+                      </td>
+                      <td className="py-2 px-3 text-2xs text-emerald-300 whitespace-nowrap">
+                        {ev.kind}
+                      </td>
+                      <td className="py-2 px-3 text-2xs uppercase text-mist-300 whitespace-nowrap">
+                        {ev.status}
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="text-mist-100 font-medium">{ev.title}</div>
+                        {ev.target && (
+                          <div className="font-mono text-[10px] text-emerald-300/80 break-all">
+                            {ev.target}
+                          </div>
+                        )}
+                        {ev.detail && (
+                          <div className="text-2xs text-mist-400 line-clamp-2">{ev.detail}</div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : tab === "audit" ? (
         <div className="poma-panel overflow-hidden">
           <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
             <table className="w-full text-left text-xs">

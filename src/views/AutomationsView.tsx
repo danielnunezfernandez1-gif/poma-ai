@@ -1,5 +1,7 @@
 import {
+  AlertTriangle,
   CheckCircle2,
+  Keyboard,
   Play,
   Plus,
   Power,
@@ -13,11 +15,25 @@ import { useCallback, useEffect, useState } from "react";
 import { formatShortError } from "../lib/format";
 import { playNotificationSound } from "../lib/sound";
 import { api } from "../lib/tauri";
-import type { AutomationCapabilityInfo, AutomationStep } from "../lib/types";
+import type { AutomationCapabilityInfo, AutomationStep, HotkeyConflictReport } from "../lib/types";
 import { useApp } from "../store/appStore";
 
-type TriggerKind = "manual" | "interval" | "daily" | "threshold";
+type TriggerKind = "manual" | "interval" | "daily" | "schedule" | "hotkey" | "threshold";
 type ThresholdMetric = "cpu" | "cpu_temp" | "ram" | "gpu" | "gpu_vram" | "gpu_temp" | "disk";
+
+const WEEK_DAYS = [
+  { id: "mon", label: "L", name: "Lun" },
+  { id: "tue", label: "M", name: "Mar" },
+  { id: "wed", label: "X", name: "Mié" },
+  { id: "thu", label: "J", name: "Jue" },
+  { id: "fri", label: "V", name: "Vie" },
+  { id: "sat", label: "S", name: "Sáb" },
+  { id: "sun", label: "D", name: "Dom" },
+] as const;
+
+const DAY_NAME_MAP: Record<string, string> = Object.fromEntries(
+  WEEK_DAYS.map((d) => [d.id, d.name])
+);
 
 const THRESHOLD_LABELS: Record<ThresholdMetric, { label: string; unit: string; defaultVal: number }> = {
   cpu: { label: "Uso de CPU", unit: "%", defaultVal: 85 },
@@ -36,6 +52,19 @@ function formatTriggerLabel(spec: string): string {
   }
   if (spec.startsWith("daily:")) {
     return `Diario a las ${spec.slice("daily:".length)}`;
+  }
+  if (spec.startsWith("schedule:")) {
+    const rest = spec.slice("schedule:".length);
+    const [days, time] = rest.split("@");
+    const dayLabels = (days || "")
+      .split(",")
+      .map((d) => DAY_NAME_MAP[d.trim()] || d)
+      .filter(Boolean)
+      .join(", ");
+    return `${dayLabels || "Sin días"} a las ${time || "09:00"}`;
+  }
+  if (spec.startsWith("hotkey:")) {
+    return `Teclas: ${spec.slice("hotkey:".length)}`;
   }
   if (spec.startsWith("threshold:")) {
     const rest = spec.slice("threshold:".length);
@@ -58,6 +87,11 @@ export function AutomationsView() {
   const [triggerKind, setTriggerKind] = useState<TriggerKind>("manual");
   const [intervalMinutes, setIntervalMinutes] = useState("30");
   const [dailyTime, setDailyTime] = useState("09:00");
+  const [selectedDays, setSelectedDays] = useState<string[]>(["mon", "wed", "fri"]);
+  const [scheduleTime, setScheduleTime] = useState("09:00");
+  const [hotkeyCombo, setHotkeyCombo] = useState("Ctrl+Alt+P");
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [hotkeyReport, setHotkeyReport] = useState<HotkeyConflictReport | null>(null);
   const [thresholdMetric, setThresholdMetric] = useState<ThresholdMetric>("cpu");
   const [thresholdValue, setThresholdValue] = useState("85");
 
@@ -83,6 +117,47 @@ export function AutomationsView() {
     void load();
   }, [load]);
 
+  // Live non-blocking hotkey conflict check
+  useEffect(() => {
+    if (triggerKind !== "hotkey" || !nativeReady || !hotkeyCombo.trim()) {
+      setHotkeyReport(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .checkHotkeyConflicts(hotkeyCombo.trim())
+      .then((rep) => {
+        if (!cancelled) setHotkeyReport(rep);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [triggerKind, hotkeyCombo, nativeReady, info?.definitions.length]);
+
+  const toggleDay = (dayId: string) => {
+    setSelectedDays((prev) =>
+      prev.includes(dayId) ? prev.filter((d) => d !== dayId) : [...prev, dayId]
+    );
+  };
+
+  const handleRecordKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!recordingHotkey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const parts: string[] = [];
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.altKey) parts.push("Alt");
+    if (e.shiftKey) parts.push("Shift");
+    if (e.metaKey) parts.push("Super");
+    const key = e.key;
+    if (!["Control", "Alt", "Shift", "Meta"].includes(key)) {
+      parts.push(key.length === 1 ? key.toUpperCase() : key);
+      setHotkeyCombo(parts.join("+"));
+      setRecordingHotkey(false);
+    }
+  };
+
   const buildTriggerSpec = (): string => {
     if (triggerKind === "manual") return "manual";
     if (triggerKind === "interval") {
@@ -91,6 +166,13 @@ export function AutomationsView() {
     }
     if (triggerKind === "daily") {
       return `daily:${dailyTime || "09:00"}`;
+    }
+    if (triggerKind === "schedule") {
+      const days = selectedDays.length > 0 ? selectedDays.join(",") : "mon";
+      return `schedule:${days}@${scheduleTime || "09:00"}`;
+    }
+    if (triggerKind === "hotkey") {
+      return `hotkey:${hotkeyReport?.normalized || hotkeyCombo.trim() || "Ctrl+Alt+P"}`;
     }
     const val = Math.max(1, Math.min(120, Number(thresholdValue) || 85));
     return `threshold:${thresholdMetric}>${val}`;
@@ -114,6 +196,14 @@ export function AutomationsView() {
       pushToast("warning", "Pon un nombre a la regla de Poma Auto.");
       return;
     }
+    if (triggerKind === "schedule" && selectedDays.length === 0) {
+      pushToast("warning", "Selecciona al menos un día de la semana.");
+      return;
+    }
+    if (triggerKind === "hotkey" && !hotkeyCombo.trim()) {
+      pushToast("warning", "Introduce o graba una combinación de teclas.");
+      return;
+    }
     if (action === "open_url" && !param.trim().startsWith("http")) {
       pushToast("warning", "Introduce una URL válida (http:// o https://).");
       return;
@@ -135,6 +225,12 @@ export function AutomationsView() {
         [step],
         true
       );
+      if (triggerKind === "hotkey") {
+        const warns = await api.syncAutomationHotkeys().catch(() => []);
+        if (warns.length > 0) {
+          pushToast("warning", `Atajo guardado, pero el SO reportó: ${warns[0]}`);
+        }
+      }
       setName("");
       setDescription("");
       setParam("");
@@ -152,6 +248,7 @@ export function AutomationsView() {
   const handleToggle = async (id: string, enabled: boolean) => {
     try {
       await api.toggleAutomation(id, !enabled);
+      await api.syncAutomationHotkeys().catch(() => []);
       await load();
     } catch (err) {
       pushToast("error", formatShortError(err));
@@ -174,6 +271,7 @@ export function AutomationsView() {
   const handleDelete = async (id: string) => {
     try {
       await api.deleteAutomation(id);
+      await api.syncAutomationHotkeys().catch(() => []);
       pushToast("info", "Regla eliminada.");
       await load();
     } catch (err) {
@@ -208,7 +306,7 @@ export function AutomationsView() {
             </h2>
           </div>
           <p className="text-xs text-mist-300 max-w-2xl">
-            Crea reglas con disparadores totalmente personalizables (manual, cada X minutos, a una hora diaria o por umbral exacto de CPU, temperatura, RAM, GPU, VRAM o disco) y acciones reales sobre tu equipo.
+            Crea reglas programadas por días y hora concretos, por combinación de teclas global (con aviso de conflicto no bloqueante), cada X minutos o por umbral de hardware. Funciona aunque Poma Vigilance esté desactivado.
           </p>
         </div>
         <span className="poma-badge bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -226,7 +324,7 @@ export function AutomationsView() {
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Nombre (ej. Aviso si GPU supera 80 °C)"
+            placeholder="Nombre (ej. Limpieza lunes y jueves)"
             className="poma-input text-xs"
           />
           <input
@@ -251,8 +349,10 @@ export function AutomationsView() {
               aria-label="Tipo de disparador"
             >
               <option value="manual">Manual (al pulsar Ejecutar)</option>
-              <option value="interval">Cada X minutos</option>
+              <option value="schedule">Días concretos y hora</option>
+              <option value="hotkey">Combinación de teclas (atajo global)</option>
               <option value="daily">Todos los días a una hora</option>
+              <option value="interval">Cada X minutos</option>
               <option value="threshold">Cuando un componente supere un umbral</option>
             </select>
 
@@ -281,6 +381,81 @@ export function AutomationsView() {
                   className="poma-input text-xs !w-36"
                 />
                 <span className="text-2xs text-mist-500">(hora local del equipo)</span>
+              </div>
+            )}
+
+            {triggerKind === "schedule" && (
+              <div className="flex flex-wrap items-center gap-2.5 sm:col-span-2">
+                <div className="flex items-center gap-1">
+                  {WEEK_DAYS.map((d) => {
+                    const active = selectedDays.includes(d.id);
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => toggleDay(d.id)}
+                        title={d.name}
+                        className={`h-8 w-8 rounded-md text-xs font-semibold border transition-colors ${
+                          active
+                            ? "bg-emerald-500 text-obsidian-950 border-emerald-400"
+                            : "bg-obsidian-900 text-mist-400 border-emerald-500/15 hover:text-mist-100"
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs text-mist-400">a las</span>
+                  <input
+                    type="time"
+                    value={scheduleTime}
+                    onChange={(e) => setScheduleTime(e.target.value)}
+                    className="poma-input text-xs !w-32"
+                  />
+                </div>
+              </div>
+            )}
+
+            {triggerKind === "hotkey" && (
+              <div className="sm:col-span-2 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Keyboard className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={hotkeyCombo}
+                    onChange={(e) => setHotkeyCombo(e.target.value)}
+                    onKeyDown={handleRecordKeyDown}
+                    placeholder="Ej. Ctrl+Alt+P"
+                    className={`poma-input text-xs font-mono flex-1 min-w-[180px] ${
+                      recordingHotkey ? "!border-emerald-400 ring-1 ring-emerald-400/50" : ""
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setRecordingHotkey((v) => !v)}
+                    className="poma-btn-secondary !py-1.5 !text-2xs shrink-0"
+                  >
+                    {recordingHotkey ? "Pulsa las teclas..." : "Grabar combinación"}
+                  </button>
+                </div>
+
+                {hotkeyReport && hotkeyReport.conflicts.length > 0 && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-2xs text-amber-200">
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-semibold">
+                        Aviso de posible conflicto (no impide crear la regla):
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5 mt-0.5">
+                        {hotkeyReport.conflicts.map((c, idx) => (
+                          <li key={idx}>{c}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

@@ -4,6 +4,7 @@ import { formatShortError } from "../lib/format";
 import { playNotificationSound } from "../lib/sound";
 import type {
   AppOverview,
+  BrowserAccessRequestRecord,
   ExternalProviderDescriptor,
   FolderAccessRequestRecord,
   ModelInfo,
@@ -25,9 +26,10 @@ export interface ToastItem {
 
 export interface ActiveGeneration {
   conversationId: string;
+  turnId: string;
   model: string;
   startedAt: number;
-  text: string;
+  stage: string;
 }
 
 interface GuardianPromptState {
@@ -66,13 +68,17 @@ interface AppContextValue {
   confirmWithGuardian: (auth: PendingAuthorization) => Promise<boolean>;
   resolveGuardianPrompt: (approved: boolean, rememberForFolder?: boolean) => Promise<void>;
   // Global persistent state
+  vigilanceEnabled: boolean;
+  setVigilanceEnabled: (enabled: boolean) => void;
   activeGenerations: Record<string, ActiveGeneration>;
   beginGeneration: (conversationId: string, model: string) => void;
-  endGeneration: (conversationId: string) => void;
+  endGeneration: (conversationId: string, cancelled?: boolean) => void;
   systemAlerts: SystemAlert[];
   setSystemAlerts: (alerts: SystemAlert[]) => void;
   pendingFolderRequests: FolderAccessRequestRecord[];
   refreshFolderRequests: () => Promise<void>;
+  pendingBrowserRequests: BrowserAccessRequestRecord[];
+  refreshBrowserRequests: () => Promise<void>;
   // Persistent version & update state (survives tab switches)
   versionInfo: VersionInfo | null;
   updateCheckResult: UpdateCheckResult | null;
@@ -103,9 +109,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [guardianQueue, setGuardianQueue] = useState<GuardianPromptState[]>([]);
   const guardianPrompt = guardianQueue[0] ?? null;
+  const [vigilanceEnabled, setVigilanceEnabled] = useState<boolean>(false);
   const [activeGenerations, setActiveGenerations] = useState<Record<string, ActiveGeneration>>({});
   const [systemAlerts, setSystemAlerts] = useState<SystemAlert[]>([]);
   const [pendingFolderRequests, setPendingFolderRequests] = useState<FolderAccessRequestRecord[]>([]);
+  const [pendingBrowserRequests, setPendingBrowserRequests] = useState<BrowserAccessRequestRecord[]>([]);
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState<boolean>(false);
@@ -113,6 +121,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [installedUpdateVersion, setInstalledUpdateVersion] = useState<string | null>(null);
   const initializedRef = useRef(false);
+  // Tracks cancelled turn IDs and short cancel timestamps so late IPC events never resurrect a stopped spinner.
+  const cancelledTurnsRef = useRef<Set<string>>(new Set());
+  const cancelledConvUntilRef = useRef<Record<string, number>>({});
 
   const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -127,19 +138,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const beginGeneration = useCallback((conversationId: string, model: string) => {
+    delete cancelledConvUntilRef.current[conversationId];
     setActiveGenerations((prev) => ({
       ...prev,
       [conversationId]: {
         conversationId,
+        turnId: "pending",
         model,
         startedAt: Date.now(),
-        text: "",
+        stage: "Preparando respuesta...",
       },
     }));
   }, []);
 
-  const endGeneration = useCallback((conversationId: string) => {
+  const endGeneration = useCallback((conversationId: string, cancelled = false) => {
+    if (cancelled) {
+      cancelledConvUntilRef.current[conversationId] = Date.now() + 2500;
+    }
     setActiveGenerations((prev) => {
+      const existing = prev[conversationId];
+      if (cancelled && existing?.turnId && existing.turnId !== "pending") {
+        cancelledTurnsRef.current.add(existing.turnId);
+      }
       if (!(conversationId in prev)) return prev;
       const next = { ...prev };
       delete next[conversationId];
@@ -152,6 +172,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const ov = await api.getAppOverview();
       setOverview(ov);
+      setVigilanceEnabled(ov.settings.background_monitoring_enabled === "true");
       const savedInterval = Number(ov.settings.monitoring_interval_ms || "3000");
       if (Number.isFinite(savedInterval) && savedInterval >= 1000) {
         setMonitoringIntervalState(savedInterval);
@@ -172,6 +193,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const reqs = await api.listFolderAccessRequests(true);
       setPendingFolderRequests(reqs);
+    } catch {
+      // ignore on init
+    }
+  }, [nativeReady]);
+
+  const refreshBrowserRequests = useCallback(async () => {
+    if (!nativeReady) return;
+    try {
+      const reqs = await api.listBrowserAccessRequests(true);
+      setPendingBrowserRequests(reqs);
     } catch {
       // ignore on init
     }
@@ -361,6 +392,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshOverview();
     void refreshDiscovery(true);
     void refreshFolderRequests();
+    void refreshBrowserRequests();
     if (nativeReady) {
       api
         .getVersionInfo()
@@ -368,33 +400,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .catch(() => {});
       void checkForUpdates(true);
     }
-  }, [nativeReady, refreshOverview, refreshDiscovery, refreshFolderRequests, checkForUpdates]);
+  }, [nativeReady, refreshOverview, refreshDiscovery, refreshFolderRequests, refreshBrowserRequests, checkForUpdates]);
 
-  // Global event listeners so streaming chat, alerts, and Guardian folder requests persist across tab switches!
+  // If user disables Poma Vigilance while viewing it, navigate away safely
+  useEffect(() => {
+    if (!vigilanceEnabled && activeSection === "vigilance") {
+      setActiveSection("settings");
+    }
+  }, [vigilanceEnabled, activeSection]);
+
+  // Global event listeners so status, alerts, and Guardian requests persist across tab switches!
   useEffect(() => {
     if (!nativeReady) return;
     const unlisteners: Array<() => void> = [];
 
     void api
-      .onChatChunk((chunk) => {
+      .onChatStatus((ev) => {
+        if (cancelledTurnsRef.current.has(ev.turn_id)) return;
+        const blockedUntil = cancelledConvUntilRef.current[ev.conversation_id] ?? 0;
+        if (Date.now() < blockedUntil) return;
+
         setActiveGenerations((prev) => {
-          if (chunk.done) {
-            if (!(chunk.conversation_id in prev)) return prev;
-            const next = { ...prev };
-            delete next[chunk.conversation_id];
-            return next;
-          }
-          const existing = prev[chunk.conversation_id];
+          const existing = prev[ev.conversation_id];
+          // Never re-create a generation if none was started or if it was already ended
+          if (!existing) return prev;
           return {
             ...prev,
-            [chunk.conversation_id]: {
-              conversationId: chunk.conversation_id,
-              model: chunk.model || existing?.model || "",
-              startedAt: existing?.startedAt ?? Date.now(),
-              text: (existing?.text ?? "") + chunk.delta,
+            [ev.conversation_id]: {
+              conversationId: ev.conversation_id,
+              turnId: ev.turn_id,
+              model: ev.model || existing.model,
+              startedAt: existing.startedAt,
+              stage: ev.stage || existing.stage,
             },
           };
         });
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onChatDone(({ conversation_id, turn_id }) => {
+        if (turn_id) cancelledTurnsRef.current.delete(turn_id);
+        endGeneration(conversation_id);
       })
       .then((u) => unlisteners.push(u));
 
@@ -405,8 +452,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .then((u) => unlisteners.push(u));
 
     void api
-      .onChatCancelled(({ conversation_id }) => {
-        endGeneration(conversation_id);
+      .onChatCancelled(({ conversation_id, turn_id }) => {
+        if (turn_id) cancelledTurnsRef.current.add(turn_id);
+        endGeneration(conversation_id, true);
       })
       .then((u) => unlisteners.push(u));
 
@@ -436,8 +484,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .then((u) => unlisteners.push(u));
 
     void api
+      .onBrowserAccessRequest((req) => {
+        setPendingBrowserRequests((prev) => [req, ...prev.filter((r) => r.id !== req.id)]);
+        pushToast(
+          "warning",
+          `El modelo solicita acceso al navegador ${req.browser_kind} (${req.profile_name}). Revísalo en Poma Guardian.`
+        );
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onBrowserAccessResolved((req) => {
+        setPendingBrowserRequests((prev) => prev.filter((r) => r.id !== req.id));
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onBrowserActionRequest(async (ev) => {
+        const ok = await confirmWithGuardian(ev.auth);
+        if (!ok) return;
+        try {
+          const msg = await api.executeBrowserAction({
+            authId: ev.auth.id,
+            browserKind: ev.browser_kind,
+            profilePath: ev.profile_path,
+            action: ev.action,
+            url: ev.url,
+            selector: ev.selector,
+            text: ev.text,
+          });
+          pushToast("success", msg);
+        } catch (err) {
+          pushToast("error", `Error en navegador: ${formatShortError(err)}`);
+        }
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
       .onAutomationRan((res) => {
-        pushToast("info", `Poma Auto '${res.name}': ${res.summary}`);
+        pushToast(res.ok ? "info" : "error", `Poma Auto '${res.name}': ${res.summary}`);
       })
       .then((u) => unlisteners.push(u));
 
@@ -567,6 +652,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       guardianPrompt,
       confirmWithGuardian,
       resolveGuardianPrompt,
+      vigilanceEnabled,
+      setVigilanceEnabled,
       activeGenerations,
       beginGeneration,
       endGeneration,
@@ -574,6 +661,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSystemAlerts,
       pendingFolderRequests,
       refreshFolderRequests,
+      pendingBrowserRequests,
+      refreshBrowserRequests,
       versionInfo,
       updateCheckResult,
       checkingUpdates,
@@ -612,12 +701,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       guardianPrompt,
       confirmWithGuardian,
       resolveGuardianPrompt,
+      vigilanceEnabled,
       activeGenerations,
       beginGeneration,
       endGeneration,
       systemAlerts,
       pendingFolderRequests,
       refreshFolderRequests,
+      pendingBrowserRequests,
+      refreshBrowserRequests,
       versionInfo,
       updateCheckResult,
       checkingUpdates,

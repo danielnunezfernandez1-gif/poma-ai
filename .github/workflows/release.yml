@@ -236,7 +236,7 @@ jobs:
           GH_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
           INSTALLERS_REPO: danielnunezfernandez1-gif/poma-ai-installers
         run: |
-          $tag = "${{ steps.prep.outputs.tag }}"
+          $tag = "${{ steps.assets.outputs.tag }}"
           $installer = Get-ChildItem -Path "release-assets" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $installer) { exit 0 }
           $targetName = "Poma_AI_${tag}_Windows_x64_Setup.exe"

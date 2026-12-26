@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 pub struct AppState {
@@ -27,6 +27,8 @@ pub struct AppState {
     pub chat: Arc<ChatService>,
     pub files: Arc<FilesService>,
     pub system: Arc<SystemMonitor>,
+    pub vigilance: Arc<crate::vigilance::VigilanceService>,
+    pub browser: Arc<crate::browser::BrowserService>,
     pub automations: Arc<AutomationsService>,
     pub ollama_pulls: Arc<OllamaPullManager>,
     pub app_data_dir: PathBuf,
@@ -244,10 +246,19 @@ pub fn delete_conversation(
 
 #[tauri::command]
 pub fn cancel_chat_generation(
+    app: AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
-) -> PomaResult<()> {
-    state.chat.cancel_generation(&conversation_id)
+) -> PomaResult<Option<String>> {
+    let cancelled_turn = state.chat.cancel_generation(&conversation_id)?;
+    let _ = app.emit(
+        "poma://chat-cancelled",
+        &serde_json::json!({
+            "conversation_id": conversation_id,
+            "turn_id": cancelled_turn,
+        }),
+    );
+    Ok(cancelled_turn)
 }
 
 #[tauri::command]
@@ -956,3 +967,292 @@ pub fn load_sound_data_url(
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(format!("data:audio/mpeg;base64,{b64}"))
 }
+
+// --- v0.5.0: Chat Activity History ---
+#[tauri::command]
+pub fn list_chat_activity(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    limit: Option<i64>,
+) -> PomaResult<Vec<crate::db::ChatActivityEvent>> {
+    state.db.list_chat_activity(&conversation_id, limit.unwrap_or(150))
+}
+
+#[tauri::command]
+pub fn list_recent_chat_activity(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> PomaResult<Vec<crate::db::ChatActivityEvent>> {
+    state.db.list_recent_chat_activity(limit.unwrap_or(200))
+}
+
+// --- v0.5.0: Poma Vigilance Patterns & Diagnostics ---
+#[tauri::command]
+pub fn get_vigilance_report(
+    state: State<'_, AppState>,
+) -> PomaResult<crate::vigilance::VigilanceReport> {
+    state.vigilance.build_report(&state.db)
+}
+
+#[tauri::command]
+pub fn clear_vigilance_history(state: State<'_, AppState>) -> PomaResult<()> {
+    state.db.clear_vigilance_history()
+}
+
+// --- v0.5.0: Thermal Diagnostics (LHM sensors) ---
+#[tauri::command]
+pub async fn get_thermal_diagnostics() -> PomaResult<Vec<crate::system::ThermalSensorInfo>> {
+    tokio::task::spawn_blocking(crate::system::get_thermal_diagnostics)
+        .await
+        .map_err(|e| crate::error::PomaError::Io(format!("Task error: {e}")))
+}
+
+// --- v0.5.0: Ollama Live Online Catalog Search ---
+#[tauri::command]
+pub async fn search_ollama_library(
+    state: State<'_, AppState>,
+    query: String,
+) -> PomaResult<Vec<crate::providers::ollama::OnlineCatalogModel>> {
+    let cache_key = format!("search:{}", query.trim().to_lowercase());
+    if let Ok(Some(cached)) = state.db.get_ollama_catalog_cache(&cache_key, 43_200) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<crate::providers::ollama::OnlineCatalogModel>>(&cached) {
+            return Ok(parsed);
+        }
+    }
+    let items = OllamaProvider::search_library_online(&query).await?;
+    if let Ok(json) = serde_json::to_string(&items) {
+        let _ = state.db.set_ollama_catalog_cache(&cache_key, &json);
+    }
+    Ok(items)
+}
+
+// --- v0.5.0: Hotkey Conflict Checker & Global Shortcut Sync ---
+#[tauri::command]
+pub fn check_hotkey_conflicts(
+    state: State<'_, AppState>,
+    combo: String,
+    ignore_id: Option<String>,
+) -> PomaResult<crate::automations::HotkeyConflictReport> {
+    Ok(crate::automations::check_hotkey_conflicts(
+        &state.db,
+        &combo,
+        ignore_id.as_deref(),
+    ))
+}
+
+#[tauri::command]
+pub fn sync_automation_hotkeys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> PomaResult<Vec<String>> {
+    Ok(crate::sync_global_hotkeys(&app, &state.db))
+}
+
+// --- v0.5.0: Web Research (Guardian-gated) ---
+#[tauri::command]
+pub async fn web_search_command(
+    state: State<'_, AppState>,
+    query: String,
+    max_results: Option<usize>,
+) -> PomaResult<Vec<crate::web::WebSearchResult>> {
+    state.guardian.ensure_tool_allowed("web.search")?;
+    crate::web::web_search(&query, max_results.unwrap_or(5)).await
+}
+
+// --- v0.5.0: Browser Profiles, Permissions, Actions, Extensions & Optimization ---
+#[tauri::command]
+pub fn discover_browser_profiles(
+    state: State<'_, AppState>,
+) -> PomaResult<Vec<crate::browser::profiles::DiscoveredBrowserProfile>> {
+    Ok(crate::browser::profiles::discover_browser_profiles(&state.app_data_dir))
+}
+
+#[tauri::command]
+pub fn list_authorized_browser_profiles(
+    state: State<'_, AppState>,
+) -> PomaResult<Vec<crate::db::AuthorizedBrowserProfile>> {
+    state.db.list_authorized_browser_profiles()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_browser_profile(
+    state: State<'_, AppState>,
+    browser_kind: String,
+    browser_name: String,
+    profile_id: String,
+    profile_name: String,
+    profile_path: String,
+    is_managed: bool,
+    can_read: bool,
+    can_interact: bool,
+    can_extensions: bool,
+    can_optimize: bool,
+) -> PomaResult<crate::db::AuthorizedBrowserProfile> {
+    state.db.upsert_authorized_browser_profile(
+        &browser_kind,
+        &browser_name,
+        &profile_id,
+        &profile_name,
+        &profile_path,
+        is_managed,
+        can_read,
+        can_interact,
+        can_extensions,
+        can_optimize,
+    )
+}
+
+#[tauri::command]
+pub fn remove_authorized_browser_profile(
+    state: State<'_, AppState>,
+    id: String,
+) -> PomaResult<()> {
+    state.db.remove_authorized_browser_profile(&id)
+}
+
+#[tauri::command]
+pub fn list_browser_access_requests(
+    state: State<'_, AppState>,
+    only_pending: Option<bool>,
+) -> PomaResult<Vec<crate::db::BrowserAccessRequestRecord>> {
+    state.db.list_browser_access_requests(only_pending.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn resolve_browser_access_request(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+    can_read: Option<bool>,
+    can_interact: Option<bool>,
+    can_extensions: Option<bool>,
+    can_optimize: Option<bool>,
+) -> PomaResult<Option<crate::db::BrowserAccessRequestRecord>> {
+    let resolved = state.db.resolve_browser_access_request(&request_id, approved)?;
+    if let Some(ref r) = resolved {
+        if approved {
+            let _ = state.db.upsert_authorized_browser_profile(
+                &r.browser_kind,
+                &r.browser_kind,
+                &r.profile_id,
+                &r.profile_name,
+                &r.profile_path,
+                r.profile_id == "poma-managed",
+                can_read.unwrap_or(true),
+                can_interact.unwrap_or(false),
+                can_extensions.unwrap_or(false),
+                can_optimize.unwrap_or(false),
+            );
+        }
+        let _ = app.emit("poma://browser-access-resolved", r);
+    }
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub fn get_browser_bridge_status(
+    state: State<'_, AppState>,
+) -> PomaResult<crate::browser::bridge::BridgeStatus> {
+    Ok(state.browser.bridge.status())
+}
+
+#[tauri::command]
+pub fn list_browser_extensions(
+    profile_path: String,
+) -> PomaResult<Vec<crate::browser::extensions::BrowserExtensionInfo>> {
+    Ok(crate::browser::extensions::list_profile_extensions(
+        std::path::Path::new(&profile_path),
+    ))
+}
+
+#[tauri::command]
+pub fn analyze_browser_profile(
+    profile_path: String,
+) -> PomaResult<crate::browser::extensions::BrowserOptimizationReport> {
+    Ok(crate::browser::extensions::analyze_browser_optimization(
+        std::path::Path::new(&profile_path),
+    ))
+}
+
+#[tauri::command]
+pub fn clean_browser_profile_caches(
+    state: State<'_, AppState>,
+    browser_kind: String,
+    profile_path: String,
+) -> PomaResult<u64> {
+    state.guardian.ensure_tool_allowed("browser.optimize")?;
+    if crate::browser::is_browser_process_running(&browser_kind) {
+        return Err(crate::error::PomaError::Validation(
+            "Cierra el navegador antes de limpiar sus cachés para evitar archivos bloqueados.".into(),
+        ));
+    }
+    crate::browser::extensions::clean_browser_safe_caches(std::path::Path::new(&profile_path))
+}
+
+#[tauri::command]
+pub fn get_extension_store_search_url(browser_kind: String, query: String) -> PomaResult<String> {
+    Ok(crate::browser::extensions::store_search_url(&browser_kind, &query))
+}
+
+#[tauri::command]
+pub async fn execute_browser_action(
+    state: State<'_, AppState>,
+    auth_id: String,
+    browser_kind: String,
+    profile_path: String,
+    action: String,
+    url: String,
+    selector: String,
+    text: String,
+) -> PomaResult<String> {
+    let auth_profiles = state.db.list_authorized_browser_profiles()?;
+    let Some(prof) = auth_profiles.iter().find(|p| p.profile_path == profile_path && p.can_interact) else {
+        return Err(crate::error::PomaError::GuardianDenied(
+            "Este perfil de navegador no tiene permiso para interactuar.".into(),
+        ));
+    };
+    let params_json = serde_json::json!({
+        "profile_id": prof.id,
+        "browser": prof.browser_name,
+        "action": action,
+        "url": url,
+        "selector": selector,
+        "text": text,
+    })
+    .to_string();
+    let target_label = if url.is_empty() { prof.profile_name.clone() } else { url.clone() };
+    let _hash = state.guardian.consume_authorization(
+        &auth_id,
+        "browser.interact",
+        &action,
+        &target_label,
+        &params_json,
+    )?;
+    let port = state.browser.cdp.ensure_session(
+        &browser_kind,
+        std::path::Path::new(&profile_path),
+        None,
+    )?;
+    state
+        .browser
+        .cdp
+        .perform_action(
+            port,
+            &crate::browser::cdp::CdpActionSpec {
+                action,
+                url: if url.is_empty() { None } else { Some(url) },
+                selector: if selector.is_empty() { None } else { Some(selector) },
+                text: if text.is_empty() { None } else { Some(text) },
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub fn close_managed_browser_sessions(state: State<'_, AppState>) -> PomaResult<()> {
+    state.browser.close_all_sessions();
+    Ok(())
+}
+
