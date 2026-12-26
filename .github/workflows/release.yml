@@ -134,10 +134,20 @@ jobs:
             throw "URL de artefacto inválida: $downloadUrl"
           }
 
-          $notes = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) {
-            $env:INPUT_NOTES.Trim()
-          } else {
-            "Actualización de Poma AI v$version. Puedes actualizar directamente desde la pestaña Versión dentro de la aplicación."
+          $notes = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) {
+            $notes = $env:INPUT_NOTES.Trim()
+          } elseif (Test-Path "CHANGELOG.md") {
+            $changelog = Get-Content -Path "CHANGELOG.md" -Raw -Encoding UTF8
+            $escapedVer = [regex]::Escape($version)
+            $pattern = "(?ms)^##\s+\[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
+            $match = [regex]::Match($changelog, $pattern)
+            if ($match.Success) {
+              $notes = $match.Groups[1].Value.Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "Actualización de Poma AI v$version. Puedes actualizar directamente desde la pestaña Versión dentro de la aplicación."
           }
 
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
