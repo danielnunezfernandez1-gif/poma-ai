@@ -1,17 +1,24 @@
 use crate::db::{AutomationDefinition, Database};
 use crate::error::{PomaError, PomaResult};
+use crate::guardian::path_guard::resolve_authorized_path;
 use crate::guardian::policy::compute_operation_hash;
 use crate::guardian::GuardianEngine;
 use crate::optimizer::{analyze_snapshot, execute_clean_temp_safe};
+use crate::providers::ollama::OllamaProvider;
 use crate::providers::registry::ProviderRegistry;
 use crate::providers::{tokio_util_compat::CancelFlag, ChatMessagePayload, ChatRequest};
-use crate::system::SystemMonitor;
+use crate::system::{SystemMonitor, SystemSnapshot};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
+use tauri::AppHandle;
+use tauri_plugin_notification::NotificationExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutomationStep {
-    pub action: String, // "optimizer_scan" | "clean_temp_safe" | "notify" | "ai_prompt"
+    /// "optimizer_scan" | "clean_temp_safe" | "notify" | "ai_prompt" | "start_ollama" | "save_system_report" | "open_url"
+    pub action: String,
     #[serde(default)]
     pub param: String,
 }
@@ -33,6 +40,41 @@ pub struct AutomationRunResult {
     pub ok: bool,
     pub summary: String,
     pub step_outputs: Vec<String>,
+}
+
+/// Evaluates customizable threshold triggers like:
+/// `threshold:cpu>85`, `threshold:cpu_temp>80`, `threshold:ram>90`,
+/// `threshold:gpu>90`, `threshold:gpu_vram>85`, `threshold:gpu_temp>82`, `threshold:disk>90`
+pub fn matches_threshold_spec(spec: &str, snap: &SystemSnapshot) -> bool {
+    let lower = spec.trim().to_lowercase();
+    let Some(rest) = lower.strip_prefix("threshold:") else {
+        return false;
+    };
+    let Some((metric, val_str)) = rest.split_once('>') else {
+        return false;
+    };
+    let Ok(threshold) = val_str.trim().parse::<f32>() else {
+        return false;
+    };
+    match metric.trim() {
+        "cpu" => snap.cpu.usage_percent >= threshold,
+        "cpu_temp" => snap.cpu.temperature_c.map(|t| t >= threshold).unwrap_or(false),
+        "ram" => snap.memory.usage_percent >= threshold,
+        "gpu" => snap
+            .gpus
+            .iter()
+            .any(|g| g.usage_percent.map(|u| u >= threshold).unwrap_or(false)),
+        "gpu_vram" => snap
+            .gpus
+            .iter()
+            .any(|g| g.vram_usage_percent.map(|u| u >= threshold).unwrap_or(false)),
+        "gpu_temp" => snap
+            .gpus
+            .iter()
+            .any(|g| g.temperature_c.map(|t| t >= threshold).unwrap_or(false)),
+        "disk" => snap.disks.iter().any(|d| d.usage_percent >= threshold),
+        _ => false,
+    }
 }
 
 pub struct AutomationsService {
@@ -59,24 +101,25 @@ impl AutomationsService {
 
     pub fn get_overview(&self) -> PomaResult<AutomationCapabilityInfo> {
         Ok(AutomationCapabilityInfo {
-            version_target: "v0.2.0".into(),
+            version_target: env!("CARGO_PKG_VERSION").into(),
             execution_enabled: true,
             supported_triggers: vec![
                 "manual".into(),
-                "interval:15 (cada 15 min)".into(),
-                "interval:60 (cada 1 hora)".into(),
-                "threshold:cpu>90".into(),
-                "threshold:ram>90".into(),
-                "threshold:disk>90".into(),
+                "interval:<minutos>".into(),
+                "daily:<HH:MM>".into(),
+                "threshold:<cpu|cpu_temp|ram|gpu|gpu_vram|gpu_temp|disk>><valor>".into(),
             ],
             supported_actions: vec![
                 "optimizer_scan".into(),
                 "clean_temp_safe".into(),
                 "notify".into(),
                 "ai_prompt".into(),
+                "start_ollama".into(),
+                "save_system_report".into(),
+                "open_url".into(),
             ],
             security_requirement:
-                "Todas las automatizaciones respetan la política automations.run de Poma Guardian y registran cada ejecución en el historial de auditoría."
+                "Todas las reglas de Poma Auto respetan la política automations.run de Poma Guardian y quedan registradas en el historial de auditoría."
                     .into(),
             definitions: self.db.list_automations()?,
         })
@@ -92,16 +135,22 @@ impl AutomationsService {
     ) -> PomaResult<AutomationDefinition> {
         if steps.is_empty() {
             return Err(PomaError::Validation(
-                "Añade al menos una acción a la automatización.".into(),
+                "Añade al menos una acción a la regla de Poma Auto.".into(),
             ));
         }
         for s in &steps {
             if !matches!(
                 s.action.as_str(),
-                "optimizer_scan" | "clean_temp_safe" | "notify" | "ai_prompt"
+                "optimizer_scan"
+                    | "clean_temp_safe"
+                    | "notify"
+                    | "ai_prompt"
+                    | "start_ollama"
+                    | "save_system_report"
+                    | "open_url"
             ) {
                 return Err(PomaError::Validation(format!(
-                    "Acción no soportada: {}",
+                    "Acción no soportada en Poma Auto: {}",
                     s.action
                 )));
             }
@@ -119,7 +168,11 @@ impl AutomationsService {
         self.db.delete_automation(id)
     }
 
-    pub async fn run_automation(&self, id: &str) -> PomaResult<AutomationRunResult> {
+    pub async fn run_automation(
+        &self,
+        app: Option<&AppHandle>,
+        id: &str,
+    ) -> PomaResult<AutomationRunResult> {
         self.guardian.ensure_tool_allowed("automations.run")?;
         let def = self
             .db
@@ -131,31 +184,120 @@ impl AutomationsService {
         for step in &steps {
             match step.action.as_str() {
                 "optimizer_scan" => {
-                    let snap = self.system.snapshot(true, false);
-                    let findings = analyze_snapshot(&snap);
+                    let sys = self.system.clone();
+                    let (snap, findings) = tokio::task::spawn_blocking(move || {
+                        let s = sys.snapshot(true, false);
+                        let f = analyze_snapshot(&s);
+                        (s, f)
+                    })
+                    .await
+                    .map_err(|e| PomaError::Io(format!("Task error: {e}")))?;
+
                     let confirmed = findings
                         .iter()
                         .filter(|f| matches!(f.category, crate::optimizer::FindingCategory::Confirmed))
                         .count();
-                    outputs.push(format!(
+                    let text = format!(
                         "Diagnóstico: CPU {:.0}%, RAM {:.0}%, {} hallazgo(s) ({} confirmado(s)).",
                         snap.cpu.usage_percent,
                         snap.memory.usage_percent,
                         findings.len(),
                         confirmed
-                    ));
+                    );
+                    outputs.push(text);
                 }
                 "clean_temp_safe" => {
-                    let res = execute_clean_temp_safe();
+                    let res = tokio::task::spawn_blocking(execute_clean_temp_safe)
+                        .await
+                        .map_err(|e| PomaError::Io(format!("Task error: {e}")))?;
                     outputs.push(res.summary);
                 }
                 "notify" => {
                     let msg = if step.param.trim().is_empty() {
-                        format!("Automatización '{}' ejecutada.", def.name)
+                        format!("Poma Auto ejecutó '{}'.", def.name)
                     } else {
                         step.param.trim().to_string()
                     };
-                    outputs.push(format!("Notificación: {msg}"));
+                    if let Some(handle) = app {
+                        let _ = handle
+                            .notification()
+                            .builder()
+                            .title(&format!("Poma Auto · {}", def.name))
+                            .body(&msg)
+                            .show();
+                    }
+                    outputs.push(format!("Notificación enviada al equipo: {msg}"));
+                }
+                "start_ollama" => {
+                    let base_url = self
+                        .db
+                        .get_provider("ollama-local")?
+                        .map(|p| p.base_url)
+                        .unwrap_or_else(|| "http://localhost:11434".into());
+                    match OllamaProvider::start_local_service(&base_url).await {
+                        Ok(m) => outputs.push(m),
+                        Err(e) => outputs.push(format!("No se pudo iniciar Ollama: {e}")),
+                    }
+                }
+                "save_system_report" => {
+                    let folders = self.db.list_authorized_folders()?;
+                    let target_folder = if !step.param.trim().is_empty() {
+                        Some(PathBuf::from(step.param.trim()))
+                    } else {
+                        folders
+                            .iter()
+                            .find(|f| !f.read_only)
+                            .map(|f| PathBuf::from(&f.path))
+                    };
+                    if let Some(dir) = target_folder {
+                        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+                        let report_path = dir.join(format!("poma-report-{ts}.md"));
+                        let raw_path = report_path.to_string_lossy().into_owned();
+                        match resolve_authorized_path(&raw_path, &folders, true) {
+                            Ok((canonical, _)) => {
+                                let sys = self.system.clone();
+                                let snap = tokio::task::spawn_blocking(move || sys.snapshot(true, false))
+                                    .await
+                                    .map_err(|e| PomaError::Io(format!("Task error: {e}")))?;
+                                let md = format!(
+                                    "# Informe Poma System ({})\n\n- **CPU:** {:.1}% ({} hilos)\n- **RAM:** {:.1}%\n- **Procesos:** {}\n- **Discos:** {}\n",
+                                    snap.timestamp,
+                                    snap.cpu.usage_percent,
+                                    snap.cpu.core_count,
+                                    snap.memory.usage_percent,
+                                    snap.process_count,
+                                    snap.disks.len()
+                                );
+                                std::fs::write(&canonical, md)?;
+                                outputs.push(format!("Informe guardado en {}", canonical.display()));
+                            }
+                            Err(e) => outputs.push(format!("Informe bloqueado por Poma Guardian: {e}")),
+                        }
+                    } else {
+                        outputs.push(
+                            "Informe omitido: autoriza una carpeta con permiso de escritura en Poma Guardian.".into(),
+                        );
+                    }
+                }
+                "open_url" => {
+                    let url = step.param.trim();
+                    if url.starts_with("https://") || url.starts_with("http://localhost") {
+                        #[cfg(target_os = "windows")]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", url])
+                                .creation_flags(0x08000000)
+                                .spawn();
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+                        }
+                        outputs.push(format!("URL abierta: {url}"));
+                    } else {
+                        outputs.push("URL omitida: solo se permiten direcciones HTTPS o localhost.".into());
+                    }
                 }
                 "ai_prompt" => {
                     let prompt = if step.param.trim().is_empty() {
@@ -198,7 +340,7 @@ impl AutomationsService {
         }
 
         let summary = if outputs.is_empty() {
-            "Automatización ejecutada sin pasos.".to_string()
+            "Regla ejecutada sin pasos.".to_string()
         } else {
             outputs.join(" | ")
         };
@@ -255,11 +397,22 @@ mod tests {
             )
             .unwrap();
 
-        let res = svc.run_automation(&def.id).await.unwrap();
+        let res = svc.run_automation(None, &def.id).await.unwrap();
         assert!(res.ok);
         assert!(res.summary.contains("Diagnóstico:"));
 
         let reloaded = db.get_automation(&def.id).unwrap().unwrap();
         assert!(reloaded.last_run_at.is_some());
+    }
+
+    #[test]
+    fn test_matches_custom_threshold_spec() {
+        let monitor = SystemMonitor::new();
+        let mut snap = monitor.snapshot(false, false);
+        snap.cpu.usage_percent = 82.0;
+        snap.memory.usage_percent = 91.0;
+        assert!(matches_threshold_spec("threshold:cpu>80", &snap));
+        assert!(!matches_threshold_spec("threshold:cpu>90", &snap));
+        assert!(matches_threshold_spec("threshold:ram>90", &snap));
     }
 }

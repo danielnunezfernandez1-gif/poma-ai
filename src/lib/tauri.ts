@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  AiWriteRequestEvent,
   AppOverview,
   AuditLogEntry,
   AuthorizedFolder,
@@ -138,7 +139,7 @@ export const api = {
     call<string>("execute_delete_file", { authId, filePath }),
 
   listToolPermissions: () => call<ToolPermission[]>("list_tool_permissions"),
-  setToolPermission: (toolName: string, mode: "ask" | "deny") =>
+  setToolPermission: (toolName: string, mode: "ask" | "allow" | "deny") =>
     call<void>("set_tool_permission", { toolName, mode }),
   listPendingAuthorizations: () => call<PendingAuthorization[]>("list_pending_authorizations"),
   approveAuthorization: (authId: string, operationHash: string) =>
@@ -219,6 +220,10 @@ export const api = {
   onAutomationRan: (cb: (res: AutomationRunResult) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<AutomationRunResult>("poma://automation-ran", (e) => cb(e.payload));
+  },
+  onAiWriteRequest: (cb: (ev: AiWriteRequestEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<AiWriteRequestEvent>("poma://ai-write-request", (e) => cb(e.payload));
   },
 
   // Version & In-App Auto-Updater

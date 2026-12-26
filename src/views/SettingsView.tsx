@@ -37,12 +37,9 @@ export function SettingsView() {
   const [permissions, setPermissions] = useState<ToolPermission[]>([]);
   const [wipeConfirm, setWipeConfirm] = useState(false);
 
-  // v0.2.0 background monitoring, autostart, and alert thresholds
-  const [autostart, setAutostart] = useState(false);
-  const [bgMonitoring, setBgMonitoring] = useState(false);
+  // v0.3.0 Poma Vigilance unified toggle + alert thresholds
+  const [vigilance, setVigilance] = useState(false);
   const [bgIntervalMs, setBgIntervalMs] = useState(15000);
-  const [minimizeToTray, setMinimizeToTray] = useState(false);
-  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [cpuUsageThr, setCpuUsageThr] = useState("90");
   const [cpuTempThr, setCpuTempThr] = useState("85");
   const [ramUsageThr, setRamUsageThr] = useState("90");
@@ -53,20 +50,16 @@ export function SettingsView() {
   const loadConfig = useCallback(async () => {
     if (!nativeReady) return;
     try {
-      const [providers, perms, settings, autoEnabled] = await Promise.all([
+      const [providers, perms, settings] = await Promise.all([
         api.listProviders(),
         api.listToolPermissions(),
         api.getSettings(),
-        api.getAutostartEnabled().catch(() => false),
       ]);
       const ollama = providers.find((p) => p.id === "ollama-local");
       if (ollama) setOllamaUrl(ollama.base_url);
       setPermissions(perms);
-      setAutostart(autoEnabled);
-      setBgMonitoring(settings.background_monitoring_enabled === "true");
+      setVigilance(settings.background_monitoring_enabled === "true");
       setBgIntervalMs(Number(settings.background_interval_ms || "15000"));
-      setMinimizeToTray(settings.minimize_to_tray === "true");
-      setNotificationsEnabled(settings.alert_notifications_enabled !== "false");
       setCpuUsageThr(settings.alert_cpu_usage_pct || "90");
       setCpuTempThr(settings.alert_cpu_temp_c || "85");
       setRamUsageThr(settings.alert_ram_usage_pct || "90");
@@ -82,15 +75,20 @@ export function SettingsView() {
     void loadConfig();
   }, [loadConfig]);
 
-  const handleToggleAutostart = async (next: boolean) => {
+  const handleToggleVigilance = async (next: boolean) => {
+    setVigilance(next);
     try {
-      const state = await api.setAutostartEnabled(next);
-      setAutostart(state);
+      await Promise.all([
+        api.setSetting("background_monitoring_enabled", String(next)),
+        api.setSetting("minimize_to_tray", String(next)),
+        api.setSetting("alert_notifications_enabled", String(next)),
+        api.setAutostartEnabled(next).catch(() => false),
+      ]);
       pushToast(
         "success",
-        state
-          ? "Poma AI se iniciará automáticamente al encender el equipo (en segundo plano)."
-          : "Inicio automático desactivado."
+        next
+          ? "Poma Vigilance activado: se ejecutará en segundo plano al iniciar el equipo."
+          : "Poma Vigilance desactivado: los avisos solo aparecerán mientras Poma AI esté abierto."
       );
     } catch (err) {
       pushToast("error", formatShortError(err));
@@ -131,7 +129,7 @@ export function SettingsView() {
     }
   };
 
-  const handleTogglePermission = async (toolName: string, mode: "ask" | "deny") => {
+  const handleTogglePermission = async (toolName: string, mode: "ask" | "allow" | "deny") => {
     try {
       await api.setToolPermission(toolName, mode);
       setPermissions((prev) =>
@@ -348,11 +346,15 @@ export function SettingsView() {
               <select
                 value={perm.mode}
                 onChange={(e) =>
-                  void handleTogglePermission(perm.tool_name, e.target.value as "ask" | "deny")
+                  void handleTogglePermission(
+                    perm.tool_name,
+                    e.target.value as "ask" | "allow" | "deny"
+                  )
                 }
                 className="poma-input !w-auto !py-1 !text-2xs"
               >
                 <option value="ask">Preguntar siempre</option>
+                <option value="allow">No preguntar (no recomendado)</option>
                 <option value="deny">Bloquear</option>
               </select>
             </div>
@@ -360,128 +362,68 @@ export function SettingsView() {
         </div>
       </section>
 
-      {/* Background monitoring, autostart & alerts */}
+      {/* Poma Vigilance & Alert Thresholds */}
       <section className="poma-panel p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Bell className="h-4 w-4 text-emerald-400" />
           <h3 className="text-sm font-semibold text-mist-100">
-            Segundo plano, inicio con el equipo y alertas
+            Poma Vigilance y alertas de rendimiento
           </h3>
         </div>
 
         <div className="space-y-3 text-xs">
-          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
-            <div>
-              <div className="text-mist-100 font-medium">
-                Monitorización en segundo plano (bajo consumo)
-              </div>
-              <div className="text-2xs text-mist-400">
-                Revisa CPU, RAM y GPU periódicamente con consumo mínimo para lanzar alertas y automatizaciones.
+          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-3 border border-emerald-500/15 cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="text-mist-100 font-semibold">Poma Vigilance</div>
+              <div className="text-2xs text-mist-400 leading-relaxed">
+                Al iniciar el equipo, se ejecuta en segundo plano con bajo consumo y manda un aviso directo al ordenador cuando alguno de los umbrales de alerta se supera.
               </div>
             </div>
             <input
               type="checkbox"
-              checked={bgMonitoring}
-              onChange={(e) => {
-                const v = e.target.checked;
-                setBgMonitoring(v);
-                void handleSaveSetting(
-                  "background_monitoring_enabled",
-                  String(v),
-                  v ? "Monitorización en segundo plano activada." : "Monitorización en segundo plano desactivada."
-                );
-              }}
-              className="h-4 w-4 accent-emerald-500"
+              checked={vigilance}
+              onChange={(e) => void handleToggleVigilance(e.target.checked)}
+              className="h-4 w-4 accent-emerald-500 shrink-0"
             />
           </label>
 
-          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
-            <div>
-              <div className="text-mist-100 font-medium">
-                Iniciar automáticamente al encender el ordenador
+          {vigilance && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-obsidian-950/40 px-3.5 py-2.5 border border-emerald-500/10">
+              <div>
+                <div className="text-mist-200 font-medium">Frecuencia en segundo plano</div>
+                <div className="text-2xs text-mist-400">
+                  Recomendado 15–30 segundos para consumo de CPU prácticamente nulo.
+                </div>
               </div>
-              <div className="text-2xs text-mist-400">
-                Arranca Poma AI en la bandeja del sistema al iniciar sesión (sin permisos de administrador).
-              </div>
+              <select
+                value={bgIntervalMs}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setBgIntervalMs(v);
+                  void handleSaveSetting("background_interval_ms", String(v));
+                }}
+                className="poma-input !w-auto !py-1.5 !text-xs"
+              >
+                <option value={10000}>Cada 10 segundos</option>
+                <option value={15000}>Cada 15 segundos (recomendado)</option>
+                <option value={30000}>Cada 30 segundos</option>
+                <option value={60000}>Cada 60 segundos</option>
+              </select>
             </div>
-            <input
-              type="checkbox"
-              checked={autostart}
-              onChange={(e) => void handleToggleAutostart(e.target.checked)}
-              className="h-4 w-4 accent-emerald-500"
-            />
-          </label>
-
-          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
-            <div>
-              <div className="text-mist-100 font-medium">
-                Mantener en la bandeja del sistema al cerrar la ventana
-              </div>
-              <div className="text-2xs text-mist-400">
-                Al pulsar la X, oculta la ventana en lugar de cerrar el proceso de vigilancia.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={minimizeToTray}
-              onChange={(e) => {
-                const v = e.target.checked;
-                setMinimizeToTray(v);
-                void handleSaveSetting("minimize_to_tray", String(v));
-              }}
-              className="h-4 w-4 accent-emerald-500"
-            />
-          </label>
-
-          <label className="flex items-center justify-between gap-3 rounded-lg bg-obsidian-950/60 px-3.5 py-2.5 border border-emerald-500/10 cursor-pointer">
-            <div>
-              <div className="text-mist-100 font-medium">Notificaciones directas al ordenador</div>
-              <div className="text-2xs text-mist-400">
-                Envía una notificación nativa del sistema cuando un componente supera el umbral configurado.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={notificationsEnabled}
-              onChange={(e) => {
-                const v = e.target.checked;
-                setNotificationsEnabled(v);
-                void handleSaveSetting("alert_notifications_enabled", String(v));
-              }}
-              className="h-4 w-4 accent-emerald-500"
-            />
-          </label>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div>
-              <div className="text-mist-200 font-medium">Frecuencia en segundo plano</div>
-              <div className="text-2xs text-mist-400">
-                Recomendado 15–30 segundos para consumo de CPU prácticamente nulo.
-              </div>
-            </div>
-            <select
-              value={bgIntervalMs}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                setBgIntervalMs(v);
-                void handleSaveSetting("background_interval_ms", String(v));
-              }}
-              className="poma-input !w-auto !py-1.5 !text-xs"
-            >
-              <option value={10000}>Cada 10 segundos</option>
-              <option value={15000}>Cada 15 segundos (recomendado)</option>
-              <option value={30000}>Cada 30 segundos</option>
-              <option value={60000}>Cada 60 segundos</option>
-            </select>
-          </div>
+          )}
 
           <div className="pt-2 border-t border-emerald-500/10 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-mist-200 font-medium">Umbrales de alerta</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-mist-200 font-medium">Umbrales de alerta</div>
+                <div className="text-2xs text-mist-400">
+                  Cuando Poma AI está abierto avisará dentro del programa aunque Poma Vigilance esté desactivado. Las notificaciones directas al equipo solo las envía Poma Vigilance.
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => void handleSaveThresholds()}
-                className="poma-btn-secondary !py-1 !text-2xs"
+                className="poma-btn-secondary !py-1 !text-2xs shrink-0"
               >
                 Guardar umbrales
               </button>

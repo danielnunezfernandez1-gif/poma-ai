@@ -13,12 +13,52 @@ import { api } from "../lib/tauri";
 import type { AutomationCapabilityInfo, AutomationStep } from "../lib/types";
 import { useApp } from "../store/appStore";
 
+type TriggerKind = "manual" | "interval" | "daily" | "threshold";
+type ThresholdMetric = "cpu" | "cpu_temp" | "ram" | "gpu" | "gpu_vram" | "gpu_temp" | "disk";
+
+const THRESHOLD_LABELS: Record<ThresholdMetric, { label: string; unit: string; defaultVal: number }> = {
+  cpu: { label: "Uso de CPU", unit: "%", defaultVal: 85 },
+  cpu_temp: { label: "Temperatura CPU", unit: "°C", defaultVal: 80 },
+  ram: { label: "Uso de RAM", unit: "%", defaultVal: 85 },
+  gpu: { label: "Uso de GPU", unit: "%", defaultVal: 90 },
+  gpu_vram: { label: "Uso de VRAM", unit: "%", defaultVal: 85 },
+  gpu_temp: { label: "Temperatura GPU", unit: "°C", defaultVal: 80 },
+  disk: { label: "Uso de Disco", unit: "%", defaultVal: 90 },
+};
+
+function formatTriggerLabel(spec: string): string {
+  if (spec === "manual") return "Manual";
+  if (spec.startsWith("interval:")) {
+    return `Cada ${spec.slice("interval:".length)} min`;
+  }
+  if (spec.startsWith("daily:")) {
+    return `Diario a las ${spec.slice("daily:".length)}`;
+  }
+  if (spec.startsWith("threshold:")) {
+    const rest = spec.slice("threshold:".length);
+    const [metric, val] = rest.split(">");
+    const info = THRESHOLD_LABELS[metric as ThresholdMetric];
+    if (info && val) {
+      return `${info.label} ≥ ${val}${info.unit}`;
+    }
+  }
+  return spec;
+}
+
 export function AutomationsView() {
   const { nativeReady, pushToast } = useApp();
   const [info, setInfo] = useState<AutomationCapabilityInfo | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [triggerSpec, setTriggerSpec] = useState("manual");
+
+  // Customizable trigger builder
+  const [triggerKind, setTriggerKind] = useState<TriggerKind>("manual");
+  const [intervalMinutes, setIntervalMinutes] = useState("30");
+  const [dailyTime, setDailyTime] = useState("09:00");
+  const [thresholdMetric, setThresholdMetric] = useState<ThresholdMetric>("cpu");
+  const [thresholdValue, setThresholdValue] = useState("85");
+
+  // Action & optional parameter
   const [action, setAction] = useState<AutomationStep["action"]>("optimizer_scan");
   const [param, setParam] = useState("");
   const [creating, setCreating] = useState(false);
@@ -38,16 +78,34 @@ export function AutomationsView() {
     void load();
   }, [load]);
 
+  const buildTriggerSpec = (): string => {
+    if (triggerKind === "manual") return "manual";
+    if (triggerKind === "interval") {
+      const mins = Math.max(1, Math.min(1440, Number(intervalMinutes) || 15));
+      return `interval:${mins}`;
+    }
+    if (triggerKind === "daily") {
+      return `daily:${dailyTime || "09:00"}`;
+    }
+    const val = Math.max(1, Math.min(120, Number(thresholdValue) || 85));
+    return `threshold:${thresholdMetric}>${val}`;
+  };
+
   const handleCreate = async () => {
     if (!name.trim()) {
-      pushToast("warning", "Pon un nombre a la automatización.");
+      pushToast("warning", "Pon un nombre a la regla de Poma Auto.");
+      return;
+    }
+    if (action === "open_url" && !param.trim().startsWith("http")) {
+      pushToast("warning", "Introduce una URL válida (http:// o https://).");
       return;
     }
     setCreating(true);
     try {
+      const triggerSpec = buildTriggerSpec();
       await api.createAutomation(
         name.trim(),
-        description.trim() || "Automatización local gestionada por Poma Guardian",
+        description.trim() || "Regla de Poma Auto gestionada bajo Poma Guardian",
         triggerSpec,
         [{ action, param: param.trim() }],
         true
@@ -55,7 +113,7 @@ export function AutomationsView() {
       setName("");
       setDescription("");
       setParam("");
-      pushToast("success", "Automatización creada y activada.");
+      pushToast("success", "Regla de Poma Auto creada y activada.");
       await load();
     } catch (err) {
       pushToast("error", formatShortError(err));
@@ -89,12 +147,27 @@ export function AutomationsView() {
   const handleDelete = async (id: string) => {
     try {
       await api.deleteAutomation(id);
-      pushToast("info", "Automatización eliminada.");
+      pushToast("info", "Regla eliminada.");
       await load();
     } catch (err) {
       pushToast("error", formatShortError(err));
     }
   };
+
+  const needsParam =
+    action === "notify" ||
+    action === "ai_prompt" ||
+    action === "save_system_report" ||
+    action === "open_url";
+
+  const paramPlaceholder =
+    action === "notify"
+      ? "Mensaje de la notificación nativa para Windows..."
+      : action === "ai_prompt"
+        ? "Prompt que se enviará al modelo de Ollama..."
+        : action === "save_system_report"
+          ? "Carpeta autorizada opcional (déjalo vacío para usar la primera carpeta con escritura)"
+          : "URL a abrir (ej. https://ollama.com)";
 
   return (
     <div className="mx-auto max-w-5xl space-y-5">
@@ -104,11 +177,11 @@ export function AutomationsView() {
           <div className="flex items-center gap-2">
             <Workflow className="h-4 w-4 text-emerald-400" />
             <h2 className="text-base font-semibold text-mist-100">
-              Poma Automations · Motor operativo v0.2.0
+              Poma Auto · Motor de automatización local
             </h2>
           </div>
           <p className="text-xs text-mist-300 max-w-2xl">
-            Crea flujos locales manuales, periódicos o por umbral de CPU/RAM/disco. Los disparadores periódicos y por umbral se evalúan automáticamente cuando la monitorización en segundo plano está activa.
+            Crea reglas con disparadores totalmente personalizables (manual, cada X minutos, a una hora diaria o por umbral exacto de CPU, temperatura, RAM, GPU, VRAM o disco) y acciones reales sobre tu equipo.
           </p>
         </div>
         <span className="poma-badge bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -118,14 +191,15 @@ export function AutomationsView() {
       </div>
 
       {/* Create form */}
-      <div className="poma-panel p-5 space-y-3">
-        <h3 className="text-sm font-semibold text-mist-100">Nueva automatización</h3>
+      <div className="poma-panel p-5 space-y-4">
+        <h3 className="text-sm font-semibold text-mist-100">Nueva regla en Poma Auto</h3>
+
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <input
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Nombre (ej. Chequeo horario de rendimiento)"
+            placeholder="Nombre (ej. Aviso si GPU supera 80 °C)"
             className="poma-input text-xs"
           />
           <input
@@ -135,47 +209,129 @@ export function AutomationsView() {
             placeholder="Descripción breve (opcional)"
             className="poma-input text-xs"
           />
-          <select
-            value={triggerSpec}
-            onChange={(e) => setTriggerSpec(e.target.value)}
-            className="poma-input text-xs"
-            aria-label="Disparador"
-          >
-            <option value="manual">Disparador: Manual</option>
-            <option value="interval:15">Disparador: Cada 15 minutos</option>
-            <option value="interval:60">Disparador: Cada 1 hora</option>
-            <option value="threshold:cpu>90">Disparador: CPU ≥ 90%</option>
-            <option value="threshold:ram>90">Disparador: RAM ≥ 90%</option>
-            <option value="threshold:disk>90">Disparador: Disco ≥ 90%</option>
-          </select>
+        </div>
+
+        {/* Customizable trigger builder */}
+        <div className="rounded-lg border border-emerald-500/15 bg-obsidian-950/70 p-3.5 space-y-3">
+          <div className="text-2xs font-semibold uppercase tracking-wider text-emerald-300">
+            Cuándo se ejecuta (Disparador)
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <select
+              value={triggerKind}
+              onChange={(e) => setTriggerKind(e.target.value as TriggerKind)}
+              className="poma-input text-xs"
+              aria-label="Tipo de disparador"
+            >
+              <option value="manual">Manual (al pulsar Ejecutar)</option>
+              <option value="interval">Cada X minutos</option>
+              <option value="daily">Todos los días a una hora</option>
+              <option value="threshold">Cuando un componente supere un umbral</option>
+            </select>
+
+            {triggerKind === "interval" && (
+              <div className="flex items-center gap-2 sm:col-span-2">
+                <span className="text-xs text-mist-400 shrink-0">Cada</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={intervalMinutes}
+                  onChange={(e) => setIntervalMinutes(e.target.value)}
+                  className="poma-input text-xs !w-28"
+                />
+                <span className="text-xs text-mist-400">minuto(s)</span>
+              </div>
+            )}
+
+            {triggerKind === "daily" && (
+              <div className="flex items-center gap-2 sm:col-span-2">
+                <span className="text-xs text-mist-400 shrink-0">A las</span>
+                <input
+                  type="time"
+                  value={dailyTime}
+                  onChange={(e) => setDailyTime(e.target.value)}
+                  className="poma-input text-xs !w-36"
+                />
+                <span className="text-2xs text-mist-500">(hora local del equipo)</span>
+              </div>
+            )}
+
+            {triggerKind === "threshold" && (
+              <>
+                <select
+                  value={thresholdMetric}
+                  onChange={(e) => {
+                    const m = e.target.value as ThresholdMetric;
+                    setThresholdMetric(m);
+                    setThresholdValue(String(THRESHOLD_LABELS[m].defaultVal));
+                  }}
+                  className="poma-input text-xs"
+                  aria-label="Componente del umbral"
+                >
+                  {Object.entries(THRESHOLD_LABELS).map(([key, meta]) => (
+                    <option key={key} value={key}>
+                      {meta.label} ({meta.unit})
+                    </option>
+                  ))}
+                </select>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-mist-400 shrink-0">≥</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={thresholdValue}
+                    onChange={(e) => setThresholdValue(e.target.value)}
+                    className="poma-input text-xs !w-24"
+                  />
+                  <span className="text-xs text-mist-400">
+                    {THRESHOLD_LABELS[thresholdMetric].unit}
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Action selector */}
+        <div className="rounded-lg border border-emerald-500/15 bg-obsidian-950/70 p-3.5 space-y-3">
+          <div className="text-2xs font-semibold uppercase tracking-wider text-emerald-300">
+            Qué acción realiza
+          </div>
           <select
             value={action}
-            onChange={(e) => setAction(e.target.value as AutomationStep["action"])}
+            onChange={(e) => {
+              setAction(e.target.value as AutomationStep["action"]);
+              setParam("");
+            }}
             className="poma-input text-xs"
             aria-label="Acción"
           >
-            <option value="optimizer_scan">Acción: Diagnóstico de Poma Optimizer</option>
-            <option value="clean_temp_safe">Acción: Limpiar archivos temporales (&gt;24 h)</option>
-            <option value="notify">Acción: Enviar notificación al equipo</option>
-            <option value="ai_prompt">Acción: Ejecutar prompt con Ollama</option>
+            <option value="notify">Enviar notificación nativa al equipo (Windows)</option>
+            <option value="optimizer_scan">Ejecutar diagnóstico de Poma Optimizer</option>
+            <option value="clean_temp_safe">Limpiar archivos temporales seguros (&gt;24 h)</option>
+            <option value="save_system_report">Guardar informe de hardware (.md) en carpeta autorizada</option>
+            <option value="start_ollama">Iniciar servicio local de Ollama (sin ventana CMD)</option>
+            <option value="ai_prompt">Ejecutar prompt automático con Ollama</option>
+            <option value="open_url">Abrir URL en el navegador predeterminado</option>
           </select>
+
+          {needsParam && (
+            <input
+              type="text"
+              value={param}
+              onChange={(e) => setParam(e.target.value)}
+              placeholder={paramPlaceholder}
+              className="poma-input text-xs"
+            />
+          )}
         </div>
 
-        {(action === "notify" || action === "ai_prompt") && (
-          <input
-            type="text"
-            value={param}
-            onChange={(e) => setParam(e.target.value)}
-            placeholder={
-              action === "notify"
-                ? "Mensaje de la notificación..."
-                : "Prompt para enviar al modelo de Ollama..."
-            }
-            className="poma-input text-xs"
-          />
-        )}
-
-        <div className="flex justify-end">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-2xs text-mist-400 font-mono">
+            Disparador resultante: {formatTriggerLabel(buildTriggerSpec())}
+          </span>
           <button
             type="button"
             onClick={() => void handleCreate()}
@@ -183,7 +339,7 @@ export function AutomationsView() {
             className="poma-btn-primary !text-xs"
           >
             <Plus className="h-3.5 w-3.5" />
-            {creating ? "Creando..." : "Crear automatización"}
+            {creating ? "Creando..." : "Crear en Poma Auto"}
           </button>
         </div>
       </div>
@@ -191,11 +347,11 @@ export function AutomationsView() {
       {/* Definitions list */}
       <div className="space-y-3">
         <div className="text-sm font-semibold text-mist-100">
-          Automatizaciones configuradas ({info?.definitions.length ?? 0})
+          Reglas configuradas ({info?.definitions.length ?? 0})
         </div>
         {!info || info.definitions.length === 0 ? (
           <div className="poma-panel p-8 text-center text-xs text-mist-500">
-            Aún no has creado ninguna automatización. Usa el formulario superior para añadir la primera.
+            Aún no has creado ninguna regla en Poma Auto. Usa el formulario superior para añadir la primera.
           </div>
         ) : (
           info.definitions.map((def) => (
@@ -212,8 +368,8 @@ export function AutomationsView() {
                   >
                     {def.enabled ? "Activa" : "Pausada"}
                   </span>
-                  <span className="poma-badge bg-obsidian-850 text-mist-300 border border-emerald-500/15 font-mono">
-                    {def.trigger_spec}
+                  <span className="poma-badge bg-obsidian-850 text-mist-300 border border-emerald-500/15">
+                    {formatTriggerLabel(def.trigger_spec)}
                   </span>
                 </div>
                 <p className="text-xs text-mist-400">{def.description}</p>

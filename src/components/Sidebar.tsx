@@ -22,9 +22,9 @@ const PRIMARY_ITEMS: NavItem[] = [
   { id: "home", label: "Inicio", icon: Home },
   { id: "chat", label: "Chat", icon: MessageSquare },
   { id: "files", label: "Poma Guardian", icon: ShieldCheck },
+  { id: "optimizer", label: "Poma Optimizer", icon: Sparkles },
+  { id: "automations", label: "Poma Auto", icon: Workflow },
   { id: "system", label: "Sistema", icon: Activity },
-  { id: "optimizer", label: "Optimización", icon: Sparkles },
-  { id: "automations", label: "Automatizaciones", icon: Workflow },
   { id: "history", label: "Historial", icon: History },
 ];
 
@@ -47,16 +47,16 @@ export function Sidebar() {
       {/* Brand header */}
       <div className="flex items-center gap-3 px-4 py-4 border-b border-emerald-500/10">
         <img
-          src="/poma-logo.svg"
+          src="/poma-logo.png"
           alt="Poma AI"
-          className="h-8 w-8 rounded-lg shrink-0"
+          className="h-8 w-8 rounded-lg shrink-0 object-cover"
         />
         <div className="min-w-0">
           <div className="text-sm font-semibold tracking-tight text-mist-100 leading-tight">
             Poma AI
           </div>
           <div className="text-2xs text-mist-400 tracking-wide uppercase">
-            v{overview?.version ?? "0.2.0"} · Control Local
+            v{overview?.version ?? "0.3.0"} · Control Local
           </div>
         </div>
       </div>

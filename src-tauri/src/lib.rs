@@ -52,8 +52,13 @@ pub fn run() {
                     .map_err(|e| std::io::Error::other(e.to_string()))?,
             );
             let registry = Arc::new(ProviderRegistry::new(db.clone()));
-            let chat = Arc::new(ChatService::new(db.clone(), registry.clone()));
             let files = Arc::new(FilesService::new(db.clone(), guardian.clone()));
+            let chat = Arc::new(ChatService::new(
+                db.clone(),
+                registry.clone(),
+                guardian.clone(),
+                files.clone(),
+            ));
             let system = Arc::new(SystemMonitor::new());
             let automations = Arc::new(AutomationsService::new(
                 db.clone(),
@@ -69,7 +74,7 @@ pub fn run() {
                 }
             }
 
-            // Lightweight system tray icon for background monitoring mode
+            // Lightweight system tray icon for Poma Vigilance background mode
             if let (Ok(open_item), Ok(quit_item)) = (
                 MenuItem::with_id(app, "tray_open", "Abrir Poma AI", true, None::<&str>),
                 MenuItem::with_id(app, "tray_quit", "Salir completamente", true, None::<&str>),
@@ -110,7 +115,7 @@ pub fn run() {
                 }
             }
 
-            // Spawn low-resource background monitor + automation scheduler
+            // Spawn low-resource Poma Vigilance + Poma Auto scheduler
             let bg_app = app.handle().clone();
             let bg_db = db.clone();
             let bg_sys = system.clone();
@@ -118,31 +123,32 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut last_notified: HashMap<String, Instant> = HashMap::new();
                 let mut last_auto_run: HashMap<String, Instant> = HashMap::new();
+                let mut last_daily_key: HashMap<String, String> = HashMap::new();
 
                 loop {
                     let settings = bg_db.get_all_settings().unwrap_or_default();
-                    let bg_enabled = settings
+                    let vigilance_enabled = settings
                         .get("background_monitoring_enabled")
                         .map(|v| v == "true")
                         .unwrap_or(false);
-                    let notify_enabled = settings
-                        .get("alert_notifications_enabled")
-                        .map(|v| v != "false")
-                        .unwrap_or(true);
                     let interval_ms: u64 = settings
                         .get("background_interval_ms")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(15_000)
                         .clamp(5_000, 120_000);
 
-                    if bg_enabled {
-                        // Ultra-lightweight snapshot: no process table or installed software scan
-                        let snap = bg_sys.snapshot(false, false);
-                        let thresholds = AlertThresholds::from_settings(&settings);
-                        let alerts = evaluate_alerts(&snap, &thresholds);
-                        let _ = bg_app.emit("poma://system-alerts", &alerts);
+                    if vigilance_enabled {
+                        let sys_clone = bg_sys.clone();
+                        let snap_res =
+                            tokio::task::spawn_blocking(move || sys_clone.snapshot(false, false))
+                                .await;
 
-                        if notify_enabled {
+                        if let Ok(snap) = snap_res {
+                            let thresholds = AlertThresholds::from_settings(&settings);
+                            let alerts = evaluate_alerts(&snap, &thresholds);
+                            let _ = bg_app.emit("poma://system-alerts", &alerts);
+
+                            // OS notifications belong strictly to Poma Vigilance
                             let now = Instant::now();
                             for alert in &alerts {
                                 let key = format!("{}:{}", alert.component, alert.metric);
@@ -155,61 +161,51 @@ pub fn run() {
                                     let _ = bg_app
                                         .notification()
                                         .builder()
-                                        .title(&alert.title)
+                                        .title(&format!("Poma Vigilance · {}", alert.title))
                                         .body(&alert.message)
                                         .show();
                                 }
                             }
-                        }
 
-                        // Evaluate active threshold/interval automations
-                        if let Ok(defs) = bg_db.list_automations() {
-                            let now = Instant::now();
-                            for def in defs.into_iter().filter(|d| d.enabled) {
-                                let spec = def.trigger_spec.trim().to_lowercase();
-                                let should_run = if let Some(mins_str) = spec.strip_prefix("interval:") {
-                                    let mins = mins_str.trim().parse::<u64>().unwrap_or(60).max(1);
-                                    last_auto_run
-                                        .get(&def.id)
-                                        .map(|t| now.duration_since(*t) >= Duration::from_secs(mins * 60))
-                                        .unwrap_or(false)
-                                } else if spec == "threshold:cpu>90" {
-                                    snap.cpu.usage_percent >= 90.0
-                                        && last_auto_run
-                                            .get(&def.id)
-                                            .map(|t| now.duration_since(*t) >= Duration::from_secs(300))
-                                            .unwrap_or(true)
-                                } else if spec == "threshold:ram>90" {
-                                    snap.memory.usage_percent >= 90.0
-                                        && last_auto_run
-                                            .get(&def.id)
-                                            .map(|t| now.duration_since(*t) >= Duration::from_secs(300))
-                                            .unwrap_or(true)
-                                } else if spec == "threshold:disk>90" {
-                                    snap.disks.iter().any(|d| d.usage_percent >= 90.0)
-                                        && last_auto_run
-                                            .get(&def.id)
-                                            .map(|t| now.duration_since(*t) >= Duration::from_secs(600))
-                                            .unwrap_or(true)
-                                } else {
-                                    false
-                                };
+                            // Evaluate active Poma Auto triggers (interval, daily HH:MM, custom threshold)
+                            if let Ok(defs) = bg_db.list_automations() {
+                                let local_now = chrono::Local::now();
+                                let hhmm = local_now.format("%H:%M").to_string();
+                                let today_key = local_now.format("%Y-%m-%d:%H:%M").to_string();
 
-                                if !last_auto_run.contains_key(&def.id) && spec.starts_with("interval:") {
-                                    last_auto_run.insert(def.id.clone(), now);
-                                }
+                                for def in defs.into_iter().filter(|d| d.enabled) {
+                                    let spec = def.trigger_spec.trim().to_lowercase();
+                                    let should_run = if let Some(mins_str) = spec.strip_prefix("interval:") {
+                                        let mins = mins_str.trim().parse::<u64>().unwrap_or(60).max(1);
+                                        if !last_auto_run.contains_key(&def.id) {
+                                            last_auto_run.insert(def.id.clone(), now);
+                                            false
+                                        } else {
+                                            last_auto_run
+                                                .get(&def.id)
+                                                .map(|t| now.duration_since(*t) >= Duration::from_secs(mins * 60))
+                                                .unwrap_or(false)
+                                        }
+                                    } else if let Some(target_hhmm) = spec.strip_prefix("daily:") {
+                                        target_hhmm.trim() == hhmm
+                                            && last_daily_key.get(&def.id).map(|k| k != &today_key).unwrap_or(true)
+                                    } else if spec.starts_with("threshold:") {
+                                        crate::automations::matches_threshold_spec(&spec, &snap)
+                                            && last_auto_run
+                                                .get(&def.id)
+                                                .map(|t| now.duration_since(*t) >= Duration::from_secs(300))
+                                                .unwrap_or(true)
+                                    } else {
+                                        false
+                                    };
 
-                                if should_run {
-                                    last_auto_run.insert(def.id.clone(), now);
-                                    if let Ok(res) = bg_auto.run_automation(&def.id).await {
-                                        let _ = bg_app.emit("poma://automation-ran", &res);
-                                        if notify_enabled {
-                                            let _ = bg_app
-                                                .notification()
-                                                .builder()
-                                                .title(&format!("Poma Automation: {}", res.name))
-                                                .body(&res.summary)
-                                                .show();
+                                    if should_run {
+                                        last_auto_run.insert(def.id.clone(), now);
+                                        if spec.starts_with("daily:") {
+                                            last_daily_key.insert(def.id.clone(), today_key.clone());
+                                        }
+                                        if let Ok(res) = bg_auto.run_automation(Some(&bg_app), &def.id).await {
+                                            let _ = bg_app.emit("poma://automation-ran", &res);
                                         }
                                     }
                                 }

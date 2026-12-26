@@ -265,28 +265,63 @@ pub fn analyze_snapshot(snap: &SystemSnapshot) -> Vec<OptimizationFinding> {
         });
     }
 
-    // Always offer a safe general maintenance action
-    findings.push(OptimizationFinding {
-        id: "general-temp-hygiene".into(),
-        category: FindingCategory::General,
-        severity: "low".into(),
-        title: "Higiene de archivos temporales de usuario".into(),
-        diagnosis: "La limpieza periódica de archivos temporales caducados (>24 h) mantiene el almacenamiento ordenado sin tocar archivos personales.".into(),
-        evidence: format!("{} procesos activos y {} unidad(es) detectadas.", snap.process_count, snap.disks.len()),
-        proposed_change: "Limpiar únicamente archivos temporales con más de 24 horas en el directorio TEMP del usuario.".into(),
-        expected_benefit: "Recupera espacio de disco de forma segura y controlada por Poma Guardian.".into(),
-        risks: "Solo borra archivos temporales antiguos; cualquier archivo en uso se respeta.".into(),
-        reversible: false,
-        requires_authorization: true,
-        fix_action: Some(OptimizerFixAction {
-            action_id: "clean_temp_safe".into(),
-            label: "Autorizar y limpiar temporales".into(),
-            target: None,
-            description: "Elimina archivos temporales de más de 24 horas en la carpeta TEMP del usuario actual.".into(),
-        }),
-    });
+    // Only report temp files when real cleanable (>24h) temp files actually exist (no false positives!)
+    let (cleanable_count, cleanable_bytes) = count_cleanable_temp_files();
+    if cleanable_count > 0 && cleanable_bytes >= 1_048_576 {
+        findings.push(OptimizationFinding {
+            id: "general-temp-hygiene".into(),
+            category: FindingCategory::General,
+            severity: "low".into(),
+            title: "Archivos temporales antiguos recuperables".into(),
+            diagnosis: "Se han detectado archivos temporales con más de 24 horas en tu carpeta TEMP.".into(),
+            evidence: format!(
+                "{} archivo(s) temporal(es) antiguo(s) ocupando {:.2} MB.",
+                cleanable_count,
+                cleanable_bytes as f64 / 1_048_576.0
+            ),
+            proposed_change: "Limpiar únicamente archivos temporales con más de 24 horas en el directorio TEMP del usuario.".into(),
+            expected_benefit: "Recupera espacio de disco de forma segura y controlada por Poma Guardian.".into(),
+            risks: "Solo borra archivos temporales antiguos; cualquier archivo en uso se respeta.".into(),
+            reversible: false,
+            requires_authorization: true,
+            fix_action: Some(OptimizerFixAction {
+                action_id: "clean_temp_safe".into(),
+                label: "Autorizar y limpiar temporales".into(),
+                target: None,
+                description: format!(
+                    "Elimina {} archivo(s) temporal(es) (>24 h, {:.2} MB) en TEMP.",
+                    cleanable_count,
+                    cleanable_bytes as f64 / 1_048_576.0
+                ),
+            }),
+        });
+    }
 
     findings
+}
+
+pub fn count_cleanable_temp_files() -> (usize, u64) {
+    let temp_dir = std::env::temp_dir();
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 3600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+        for entry in entries.flatten().take(500) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::now());
+            if modified <= cutoff {
+                count += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, bytes)
 }
 
 pub fn request_optimizer_fix(
@@ -432,8 +467,10 @@ pub fn execute_optimizer_fix(
         "open_startup_settings" => {
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", "ms-settings:startupapps"])
+                    .creation_flags(0x08000000)
                     .spawn();
             }
             OptimizerFixResult {
@@ -446,8 +483,10 @@ pub fn execute_optimizer_fix(
         "open_storage_settings" => {
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", "ms-settings:storagesense"])
+                    .creation_flags(0x08000000)
                     .spawn();
             }
             OptimizerFixResult {

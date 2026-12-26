@@ -434,8 +434,20 @@ fn query_cpu_and_ram_temperatures() -> (Option<f32>, Option<f32>) {
 #[cfg(target_os = "windows")]
 fn query_windows_thermal_zone_c() -> Option<f32> {
     use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<f32>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, val)) = *guard {
+            if ts.elapsed() < Duration::from_secs(45) {
+                return val;
+            }
+        }
+    }
+
     // Win32_PerfFormattedData_Counters_ThermalZoneInformation works without admin rights (returns Kelvin).
-    // Falls back to MSAcpi_ThermalZoneTemperature (decikelvins) when accessible.
     let ps = r#"
       $t = (Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue | Where-Object { $_.Temperature -gt 200 } | Select-Object -First 1).Temperature;
       if ($t) { [math]::Round($t - 273.15, 1) } else {
@@ -444,18 +456,25 @@ fn query_windows_thermal_zone_c() -> Option<f32> {
       }
     "#;
     let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+        .stdin(std::process::Stdio::null())
         .creation_flags(0x08000000);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    let result = cmd.output().ok().and_then(|out| {
+        if !out.status.success() {
+            return None;
+        }
+        let val = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .replace(',', ".")
+            .parse::<f32>()
+            .ok()?;
+        if val > 1.0 && val < 140.0 { Some(val) } else { None }
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), result));
     }
-    let val = String::from_utf8_lossy(&out.stdout).trim().replace(',', ".").parse::<f32>().ok()?;
-    if val > 1.0 && val < 140.0 {
-        Some(val)
-    } else {
-        None
-    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -486,7 +505,8 @@ fn query_nvidia_gpus() -> Vec<GpuMetrics> {
     cmd.args([
         "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr,driver_version",
         "--format=csv,noheader,nounits",
-    ]);
+    ])
+    .stdin(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -540,8 +560,9 @@ fn collect_software_summary() -> SoftwareSummary {
         use std::os::windows::process::CommandExt;
         let run_ps = |script: &str| -> Vec<String> {
             let mut cmd = std::process::Command::new("powershell");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-            cmd.creation_flags(0x08000000);
+            cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                .stdin(std::process::Stdio::null())
+                .creation_flags(0x08000000);
             match cmd.output() {
                 Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -552,13 +573,19 @@ fn collect_software_summary() -> SoftwareSummary {
                 _ => Vec::new(),
             }
         };
+        // Only count real current-user startup apps (HKCU Run + user Startup folder), excluding PowerShell PS* metadata and desktop.ini
         startup_items = run_ps(
-            "Get-CimInstance Win32_StartupCommand | Select-Object -ExpandProperty Name",
+            "$items = @(); \
+             $reg = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -ErrorAction SilentlyContinue; \
+             if ($reg) { $items += ($reg.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | Select-Object -ExpandProperty Name) }; \
+             $dir = [Environment]::GetFolderPath('Startup'); \
+             if (Test-Path $dir) { $items += (Get-ChildItem -Path $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | Select-Object -ExpandProperty BaseName) }; \
+             $items | Sort-Object -Unique",
         );
         installed_apps_sample = run_ps(
-            "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Where-Object { $_.DisplayName } | Select-Object -ExpandProperty DisplayName | Sort-Object -Unique",
+            "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | Select-Object -ExpandProperty DisplayName | Sort-Object -Unique",
         );
-        note = "Datos recopilados en modo solo lectura mediante Win32_StartupCommand y Registro de desinstalación.".into();
+        note = "Aplicaciones de inicio del usuario actual (HKCU\\Run y carpeta Inicio).".into();
     }
 
     #[cfg(target_os = "linux")]

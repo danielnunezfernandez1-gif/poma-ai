@@ -339,6 +339,26 @@ impl Database {
                     params![tool, mode, now],
                 )?;
             }
+
+            // One-time v0.3.0 migration: default all tool permissions to "ask"
+            let migrated: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'v030_tool_perms_ask_migrated'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if migrated.is_none() {
+                conn.execute(
+                    "UPDATE tool_permissions SET mode = 'ask', updated_at = ?1",
+                    params![now],
+                )?;
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('v030_tool_perms_ask_migrated', 'true')
+                     ON CONFLICT(key) DO UPDATE SET value = 'true'",
+                    [],
+                )?;
+            }
             Ok(())
         })
     }
@@ -834,9 +854,9 @@ impl Database {
     }
 
     pub fn set_tool_permission(&self, tool_name: &str, mode: &str) -> PomaResult<()> {
-        if mode != "ask" && mode != "deny" {
+        if mode != "ask" && mode != "allow" && mode != "deny" {
             return Err(PomaError::Validation(
-                "El modo de permiso en v0.1.0 solo admite 'ask' o 'deny'".into(),
+                "El modo de permiso solo admite 'ask', 'allow' o 'deny'".into(),
             ));
         }
         let now = Utc::now().to_rfc3339();

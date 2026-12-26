@@ -196,9 +196,16 @@ export interface PendingAuthorization {
   approved: boolean;
 }
 
+export interface AiWriteRequestEvent {
+  conversation_id: string;
+  file_path: string;
+  content: string;
+  auth: PendingAuthorization;
+}
+
 export interface ToolPermission {
   tool_name: string;
-  mode: "ask" | "deny";
+  mode: "ask" | "allow" | "deny";
   updated_at: string;
 }
 
@@ -341,7 +348,14 @@ export interface OptimizationFinding {
 }
 
 export interface AutomationStep {
-  action: "optimizer_scan" | "clean_temp_safe" | "notify" | "ai_prompt";
+  action:
+    | "optimizer_scan"
+    | "clean_temp_safe"
+    | "notify"
+    | "ai_prompt"
+    | "start_ollama"
+    | "save_system_report"
+    | "open_url";
   param: string;
 }
 

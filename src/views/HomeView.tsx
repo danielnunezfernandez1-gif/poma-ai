@@ -56,7 +56,7 @@ export function HomeView() {
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             <span className="text-xs font-medium uppercase tracking-wider text-emerald-300">
-              Poma AI v{overview?.version ?? "0.2.0"} · Núcleo activo
+              Poma AI v{overview?.version ?? "0.3.0"} · Núcleo activo
             </span>
           </div>
           <h2 className="text-xl font-semibold tracking-tight text-mist-100">
@@ -282,9 +282,9 @@ export function HomeView() {
             {
               id: "automations" as const,
               icon: Workflow,
-              title: "Automatizaciones",
+              title: "Poma Auto",
               status: "Operativo",
-              desc: "Flujos locales manuales, periódicos y por umbral de rendimiento.",
+              desc: "Flujos locales con disparadores por hora, intervalo o umbral y acciones personalizables.",
             },
           ].map(({ id, icon: Icon, title, status, desc }) => (
             <button

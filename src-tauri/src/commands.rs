@@ -40,7 +40,7 @@ pub fn get_app_overview(state: State<'_, AppState>) -> PomaResult<serde_json::Va
     let settings = state.db.get_all_settings()?;
     Ok(serde_json::json!({
         "name": "Poma AI",
-        "version": "0.1.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "counts": counts,
@@ -395,26 +395,33 @@ pub fn restore_backup(state: State<'_, AppState>, backup_id: String) -> PomaResu
     state.guardian.restore_backup(&backup_id)
 }
 
-// --- Poma System & Optimizer ---
+// --- Poma System & Optimizer (async + spawn_blocking so UI never freezes) ---
 #[tauri::command]
-pub fn get_system_snapshot(
+pub async fn get_system_snapshot(
     state: State<'_, AppState>,
     include_processes: Option<bool>,
     include_software: Option<bool>,
-) -> SystemSnapshot {
-    state.system.snapshot(
-        include_processes.unwrap_or(true),
-        include_software.unwrap_or(false),
-    )
+) -> PomaResult<SystemSnapshot> {
+    let sys = state.system.clone();
+    let inc_p = include_processes.unwrap_or(true);
+    let inc_s = include_software.unwrap_or(false);
+    tokio::task::spawn_blocking(move || sys.snapshot(inc_p, inc_s))
+        .await
+        .map_err(|e| crate::error::PomaError::Io(format!("System task error: {e}")))
 }
 
 #[tauri::command]
-pub fn run_optimizer_analysis(
+pub async fn run_optimizer_analysis(
     state: State<'_, AppState>,
-) -> (SystemSnapshot, Vec<OptimizationFinding>) {
-    let snap = state.system.snapshot(true, true);
-    let findings = analyze_snapshot(&snap);
-    (snap, findings)
+) -> PomaResult<(SystemSnapshot, Vec<OptimizationFinding>)> {
+    let sys = state.system.clone();
+    tokio::task::spawn_blocking(move || {
+        let snap = sys.snapshot(true, true);
+        let findings = analyze_snapshot(&snap);
+        (snap, findings)
+    })
+    .await
+    .map_err(|e| crate::error::PomaError::Io(format!("Optimizer task error: {e}")))
 }
 
 #[tauri::command]
@@ -443,13 +450,18 @@ pub fn execute_optimizer_fix(
 }
 
 #[tauri::command]
-pub fn evaluate_system_alerts(
+pub async fn evaluate_system_alerts(
     state: State<'_, AppState>,
 ) -> PomaResult<Vec<crate::system::SystemAlert>> {
     let settings = state.db.get_all_settings()?;
     let thresholds = crate::system::AlertThresholds::from_settings(&settings);
-    let snap = state.system.snapshot(false, false);
-    Ok(crate::system::evaluate_alerts(&snap, &thresholds))
+    let sys = state.system.clone();
+    tokio::task::spawn_blocking(move || {
+        let snap = sys.snapshot(false, false);
+        crate::system::evaluate_alerts(&snap, &thresholds)
+    })
+    .await
+    .map_err(|e| crate::error::PomaError::Io(format!("Alerts task error: {e}")))
 }
 
 // --- Autostart (Windows / Linux login) ---
@@ -512,10 +524,11 @@ pub fn delete_automation(state: State<'_, AppState>, id: String) -> PomaResult<(
 
 #[tauri::command]
 pub async fn run_automation_now(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> PomaResult<crate::automations::AutomationRunResult> {
-    state.automations.run_automation(&id).await
+    state.automations.run_automation(Some(&app), &id).await
 }
 
 // --- Version & In-App Auto-Updater ---

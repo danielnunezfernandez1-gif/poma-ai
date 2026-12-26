@@ -336,14 +336,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     void api
       .onAutomationRan((res) => {
-        pushToast("info", `Automatización '${res.name}': ${res.summary}`);
+        pushToast("info", `Poma Auto '${res.name}': ${res.summary}`);
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onAiWriteRequest(async (ev) => {
+        const ok = await confirmWithGuardian(ev.auth);
+        if (!ok) return;
+        try {
+          await api.executeWriteFile(ev.auth.id, ev.file_path, ev.content);
+          pushToast("success", `Archivo creado/guardado: ${ev.file_path}`);
+        } catch (err) {
+          pushToast("error", `Error al escribir archivo: ${formatShortError(err)}`);
+        }
       })
       .then((u) => unlisteners.push(u));
 
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [nativeReady, endGeneration, pushToast]);
+  }, [nativeReady, endGeneration, pushToast, confirmWithGuardian]);
 
   const ollamaStatus = useMemo(
     () => providerStatuses.find((s) => s.kind === "ollama") ?? null,

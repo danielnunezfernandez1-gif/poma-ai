@@ -690,7 +690,7 @@ export function ChatView() {
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
           {messages.length === 0 && !isStreaming && (
             <div className="flex h-full flex-col items-center justify-center text-center max-w-md mx-auto space-y-3">
-              <img src="/poma-logo.svg" alt="Poma AI" className="h-11 w-11 opacity-85" />
+              <img src="/poma-logo.png" alt="Poma AI" className="h-12 w-12 rounded-xl opacity-90 object-cover" />
               <div className="text-base font-semibold text-mist-100">¿En qué trabajamos hoy?</div>
               <p className="text-xs text-mist-400 leading-relaxed">
                 Cada chat conserva su propio modelo de IA y puede agruparse en proyectos. Si necesitas que el modelo lea tus carpetas, autorízalas en Poma Guardian.

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0] — 2026-12-26
+### Novedades
+- **Nuevo logo e icono oficial de Poma AI**: aplicado en la interfaz interna, favicon, icono de ventana, instalador de Windows y acceso directo de escritorio.
+- **Creación y edición real de archivos desde el Chat con Poma Guardian**: el modelo ya puede crear y modificar archivos dentro de carpetas autorizadas (mediante bloques `[POMA_WRITE_FILE]`). En modo *Preguntar siempre* aparece la ventana de confirmación de Poma Guardian con diff previo y copia de seguridad; en modo *No preguntar (no recomendado)* guarda directamente dejando registro en Auditoría y backup SHA-256.
+- **Poma Auto (antes «Automatizaciones»)**: nuevo constructor de disparadores totalmente personalizables (manual, cada X minutos, diario a una hora HH:MM o por umbral exacto de CPU, temperatura CPU, RAM, GPU, VRAM, temperatura GPU o disco) y nuevas acciones (`start_ollama`, `save_system_report`, `open_url` además de notificación nativa, diagnóstico, limpieza segura y prompt IA).
+- **Poma Vigilance**: configuración de segundo plano simplificada en un único interruptor (*«Al iniciar el equipo, se ejecuta en segundo plano con bajo consumo y manda un aviso directo al ordenador cuando alguno de los umbrales de alerta se supera»*). La frecuencia en segundo plano solo se despliega al activarlo, mientras los umbrales de alerta permanecen siempre visibles para avisos dentro de la app.
+- **Permisos por herramienta (Poma Guardian)**: todas las herramientas pasan a *Preguntar siempre* por defecto y se añade la opción **No preguntar (no recomendado)**.
+- **Nueva organización de la barra lateral**: Inicio, Chat, Poma Guardian, Poma Optimizer, Poma Auto, Sistema e Historial.
+
+### Correcciones
+- **Cero ventanas CMD emergentes en Windows**: al iniciar Ollama (priorizando la app GUI `ollama app.exe` y sin `DETACHED_PROCESS`), al enviar el primer prompt y durante el reposo/monitorización.
+- **Poma System sin congelaciones**: la lectura de métricas de hardware y el análisis de Poma Optimizer se ejecutan ahora de forma asíncrona en segundo plano (`spawn_blocking`) con caché térmica para mantener la interfaz siempre fluida.
+- **Notificaciones reales al equipo en Poma Auto**: la acción de notificación ahora envía una notificación nativa de Windows además del registro interno.
+- **Eliminación de falsos positivos en Poma Optimizer**: el conteo de aplicaciones de inicio se limita a programas de arranque del usuario (`HKCU\...\Run` y carpeta `Startup`) y la limpieza de temporales solo se sugiere si realmente existen archivos antiguos (>24 h) pendientes de limpiar.
+- **Versión superior izquierda corregida**: el indicador bajo el logo lee ahora la versión real compilada del binario en lugar de quedar fijado en `0.1.0`.
+
 ## [0.2.0] — 2026-12-26
 ### Novedades
 - **Poma Automations operativo**: crea, activa/pausa, elimina y ejecuta automatizaciones locales (manuales, periódicas cada 15/60 min o por umbral de CPU/RAM/disco) con acciones reales (`optimizer_scan`, limpieza segura de temporales, notificaciones nativas y prompts con Ollama) auditadas por Poma Guardian.

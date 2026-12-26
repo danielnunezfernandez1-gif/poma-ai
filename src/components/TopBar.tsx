@@ -9,10 +9,10 @@ const TITLES: Record<NavSection, { title: string; subtitle: string }> = {
   files: { title: "Poma Guardian", subtitle: "Solicitudes de acceso del modelo, carpetas autorizadas y control seguro" },
   system: { title: "Poma System", subtitle: "Monitorización real, gráficas desplegables y alertas térmicas" },
   optimizer: { title: "Poma Optimizer", subtitle: "Diagnóstico basado en evidencia y soluciones autorizadas" },
-  automations: { title: "Automatizaciones", subtitle: "Flujos locales bajo control de Poma Guardian" },
+  automations: { title: "Poma Auto", subtitle: "Automatizaciones locales con disparadores y acciones personalizables" },
   history: { title: "Historial y Auditoría", subtitle: "Registro de Poma Guardian y copias de seguridad" },
   version: { title: "Versión y Actualizaciones", subtitle: "Versión instalada, comprobación y actualización integrada" },
-  settings: { title: "Configuración", subtitle: "Proveedores, segundo plano, alertas, permisos y datos" },
+  settings: { title: "Configuración", subtitle: "Proveedores, Poma Vigilance, alertas, permisos y datos" },
 };
 
 export function TopBar() {

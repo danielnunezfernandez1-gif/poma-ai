@@ -1,7 +1,9 @@
 use crate::db::{ChatProject, ConversationRecord, Database, FolderAccessRequestRecord, MessageRecord};
 use crate::error::{PomaError, PomaResult};
+use crate::files::FilesService;
 use crate::guardian::path_guard::resolve_authorized_path;
 use crate::guardian::policy::compute_operation_hash;
+use crate::guardian::GuardianEngine;
 use crate::providers::registry::ProviderRegistry;
 use crate::providers::{tokio_util_compat::CancelFlag, ChatMessagePayload, ChatRequest, ChatStreamChunk};
 use std::collections::HashMap;
@@ -12,14 +14,23 @@ use tauri::{AppHandle, Emitter};
 pub struct ChatService {
     db: Arc<Database>,
     registry: Arc<ProviderRegistry>,
+    guardian: Arc<GuardianEngine>,
+    files: Arc<FilesService>,
     active_streams: Arc<Mutex<HashMap<String, CancelFlag>>>,
 }
 
 impl ChatService {
-    pub fn new(db: Arc<Database>, registry: Arc<ProviderRegistry>) -> Self {
+    pub fn new(
+        db: Arc<Database>,
+        registry: Arc<ProviderRegistry>,
+        guardian: Arc<GuardianEngine>,
+        files: Arc<FilesService>,
+    ) -> Self {
         Self {
             db,
             registry,
+            guardian,
+            files,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -111,15 +122,20 @@ impl ChatService {
     fn build_guardian_filesystem_context(&self, user_text: &str) -> String {
         let folders = self.db.list_authorized_folders().unwrap_or_default();
         let mut ctx = String::from(
-            "\n\n[CONTEXTO DE POMA GUARDIAN — ACCESO A CARPETAS]\n\
+            "\n\n[CONTEXTO DE POMA GUARDIAN — ACCESO Y ESCRITURA DE ARCHIVOS]\n\
              Solo tienes acceso real a las carpetas autorizadas listadas abajo.\n\
-             Si el usuario pide analizar, leer o trabajar con carpetas que NO están en la lista de autorizadas, NO inventes su contenido. \
-             Solicita autorización incluyendo exactamente este bloque al final de tu respuesta:\n\
+             1) Si necesitas acceder a carpetas que NO están en la lista de autorizadas, NO inventes su contenido. Solicita permiso al final de tu respuesta:\n\
              [POMA_REQUEST_FOLDERS]\n\
-             motivo: <explicación breve de para qué necesitas acceder>\n\
+             motivo: <explicación breve>\n\
              rutas: <ruta_absoluta_1> | <ruta_absoluta_2>\n\
-             [/POMA_REQUEST_FOLDERS]\n\
-             El usuario revisará tu solicitud en la pestaña Poma Guardian y podrá autorizar todas, solo algunas o ninguna.\n",
+             [/POMA_REQUEST_FOLDERS]\n\n\
+             2) Si el usuario te pide CREAR o EDITAR un archivo dentro de una carpeta autorizada (que NO sea solo lectura), incluye este bloque exacto en tu respuesta para que Poma Guardian lo guarde realmente en el disco:\n\
+             [POMA_WRITE_FILE]\n\
+             ruta: <ruta_absoluta_completa_del_archivo>\n\
+             contenido:\n\
+             <contenido completo del archivo>\n\
+             [/POMA_WRITE_FILE]\n\
+             Puedes incluir uno o varios bloques [POMA_WRITE_FILE]. Usa siempre la ruta absoluta exacta combinando la carpeta autorizada y el nombre del archivo.\n",
         );
 
         if folders.is_empty() {
@@ -300,10 +316,105 @@ impl ChatService {
 
         match result {
             Ok((text, eval_count, duration_ms)) => {
-                // Check if the model requested access to unauthorized folders
-                let (clean_text, folder_req) = parse_folder_request_block(&text);
+                // 1) Parse [POMA_WRITE_FILE] blocks (create/edit files in authorized folders)
+                let (after_write_text, write_blocks) = parse_write_file_blocks(&text);
+                // 2) Parse [POMA_REQUEST_FOLDERS] block
+                let (clean_text, folder_req) = parse_folder_request_block(&after_write_text);
                 let mut final_text = clean_text;
                 let mut kind = classify_message_kind(&final_text);
+
+                if !write_blocks.is_empty() {
+                    let write_mode = self
+                        .db
+                        .get_tool_permission("files.write")
+                        .unwrap_or_else(|_| "ask".into());
+                    let authorized_folders = self.db.list_authorized_folders().unwrap_or_default();
+
+                    for (file_path, file_content) in write_blocks {
+                        match resolve_authorized_path(&file_path, &authorized_folders, true) {
+                            Ok(_) => {
+                                if write_mode == "deny" {
+                                    final_text.push_str(&format!(
+                                        "\n\n> **Bloqueado por Poma Guardian:** `files.write` está en modo *Bloquear* para `{file_path}`."
+                                    ));
+                                } else if write_mode == "allow" {
+                                    // Auto-approved mode ("No preguntar (no recomendado)"): still creates backup & audit log!
+                                    match self.files.request_write_file(&file_path, &file_content) {
+                                        Ok(auth) => {
+                                            if self
+                                                .guardian
+                                                .approve_authorization(&auth.id, &auth.operation_hash)
+                                                .is_ok()
+                                            {
+                                                match self.files.execute_write_file(&auth.id, &file_path, &file_content) {
+                                                    Ok(_) => {
+                                                        kind = "execution";
+                                                        final_text.push_str(&format!(
+                                                            "\n\n> **Archivo guardado por Poma Guardian:** `{file_path}`"
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        final_text.push_str(&format!(
+                                                            "\n\n> **Error al guardar `{file_path}`:** {e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            final_text.push_str(&format!(
+                                                "\n\n> **No se pudo preparar escritura en `{file_path}`:** {e}"
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    // Default "ask": prepare Guardian authorization and prompt user in UI modal
+                                    match self.files.request_write_file(&file_path, &file_content) {
+                                        Ok(auth) => {
+                                            kind = "action_proposal";
+                                            let _ = app.emit(
+                                                "poma://ai-write-request",
+                                                serde_json::json!({
+                                                    "conversation_id": conversation_id,
+                                                    "file_path": file_path,
+                                                    "content": file_content,
+                                                    "auth": auth,
+                                                }),
+                                            );
+                                            final_text.push_str(&format!(
+                                                "\n\n> **Propuesta de escritura enviada a Poma Guardian:** `{file_path}` (confirma en la ventana emergente para crear/guardar el archivo)."
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            final_text.push_str(&format!(
+                                                "\n\n> **No se pudo proponer escritura en `{file_path}`:** {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                // Parent folder not authorized or read-only -> auto-request access in Poma Guardian!
+                                if let Some(parent) = Path::new(&file_path).parent() {
+                                    let parent_str = parent.to_string_lossy().into_owned();
+                                    if !parent_str.is_empty() {
+                                        if let Ok(req_rec) = self.db.create_folder_access_request(
+                                            &conversation_id,
+                                            &format!("Crear/editar el archivo {file_path}"),
+                                            &[parent_str],
+                                        ) {
+                                            let _ = app.emit("poma://folder-access-request", &req_rec);
+                                        }
+                                    }
+                                }
+                                kind = "action_proposal";
+                                final_text.push_str(&format!(
+                                    "\n\n> **Acceso requerido en Poma Guardian:** {e}. Se ha enviado una solicitud para autorizar la carpeta."
+                                ));
+                            }
+                        }
+                    }
+                }
 
                 if let Some((reason, paths)) = folder_req {
                     let authorized: Vec<String> = self
@@ -513,6 +624,62 @@ pub fn parse_folder_request_block(text: &str) -> (String, Option<(String, Vec<St
     }
 }
 
+pub fn parse_write_file_blocks(text: &str) -> (String, Vec<(String, String)>) {
+    let start_tag = "[POMA_WRITE_FILE]";
+    let end_tag = "[/POMA_WRITE_FILE]";
+    let mut remaining = text;
+    let mut clean_parts: Vec<&str> = Vec::new();
+    let mut blocks: Vec<(String, String)> = Vec::new();
+
+    while let Some(start) = remaining.find(start_tag) {
+        let before = &remaining[..start];
+        if !before.trim().is_empty() {
+            clean_parts.push(before.trim_end());
+        }
+        let after_start = &remaining[start + start_tag.len()..];
+        let Some(end_rel) = after_start.find(end_tag) else {
+            clean_parts.push(&remaining[start..]);
+            remaining = "";
+            break;
+        };
+        let body = &after_start[..end_rel];
+        let mut path = String::new();
+        let mut content_lines: Vec<&str> = Vec::new();
+        let mut in_content = false;
+
+        for line in body.lines() {
+            if in_content {
+                content_lines.push(line);
+                continue;
+            }
+            let trimmed = line.trim();
+            let lower = trimmed.to_lowercase();
+            if lower.starts_with("ruta:") {
+                path = trimmed[5..]
+                    .trim()
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+                    .to_string();
+            } else if lower.starts_with("contenido:") {
+                in_content = true;
+                let rest = trimmed[10..].trim();
+                if !rest.is_empty() {
+                    content_lines.push(rest);
+                }
+            }
+        }
+        if !path.is_empty() {
+            blocks.push((path, content_lines.join("\n")));
+        }
+        remaining = &after_start[end_rel + end_tag.len()..];
+    }
+
+    if !remaining.trim().is_empty() {
+        clean_parts.push(remaining.trim_start());
+    }
+
+    (clean_parts.join("\n\n"), blocks)
+}
+
 fn classify_message_kind(text: &str) -> &'static str {
     let lower = text.to_lowercase();
     if lower.contains("plan:") || lower.contains("paso 1") || lower.contains("## plan") {
@@ -540,5 +707,21 @@ rutas: C:\\Users\\Daniel\\ProyectoA | C:\\Users\\Daniel\\Docs\n\
         let (reason, paths) = parsed.expect("should parse folder request");
         assert_eq!(reason, "Analizar el código fuente y las pruebas");
         assert_eq!(paths, vec!["C:\\Users\\Daniel\\ProyectoA", "C:\\Users\\Daniel\\Docs"]);
+    }
+
+    #[test]
+    fn test_parse_write_file_blocks() {
+        let raw = "Voy a crear el archivo ahora.\n\n\
+[POMA_WRITE_FILE]\n\
+ruta: C:\\Users\\Daniel\\Notas\\hola.txt\n\
+contenido:\n\
+Hola mundo\n\
+Segunda linea\n\
+[/POMA_WRITE_FILE]";
+        let (clean, blocks) = parse_write_file_blocks(raw);
+        assert_eq!(clean, "Voy a crear el archivo ahora.");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].0, "C:\\Users\\Daniel\\Notas\\hola.txt");
+        assert_eq!(blocks[0].1, "Hola mundo\nSegunda linea");
     }
 }
