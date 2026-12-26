@@ -14,6 +14,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -21,7 +22,11 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo test --manifest-path src-tauri/Cargo.toml
-      - run: npx tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - name: Build unsigned Windows NSIS installer (CI)
+        shell: pwsh
+        run: |
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path "tauri.ci.conf.json" -Encoding UTF8
+          npx tauri build --bundles nsis --config tauri.ci.conf.json
       - uses: actions/upload-artifact@v4
         with:
           name: poma-ai-windows-nsis

@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"Least-privilege capability for Poma AI main window","local":true,"windows":["main"],"permissions":["core:default","core:event:default","opener:default","updater:default","process:default"]}}
