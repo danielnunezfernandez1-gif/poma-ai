@@ -8,6 +8,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Square,
   Workflow,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -26,7 +27,9 @@ export function HomeView() {
     selectedModel,
     discovering,
     startingOllama,
+    stoppingOllama,
     startOllama,
+    stopOllama,
     refreshDiscovery,
     setActiveSection,
   } = useApp();
@@ -56,19 +59,19 @@ export function HomeView() {
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             <span className="text-xs font-medium uppercase tracking-wider text-emerald-300">
-              Poma AI v{overview?.version ?? "0.3.0"} · Núcleo activo
+              Poma AI v{overview?.version ?? "0.4.0"} · Núcleo activo
             </span>
           </div>
           <h2 className="text-xl font-semibold tracking-tight text-mist-100">
             Tu centro de control inteligente, ligero y bajo tu permiso
           </h2>
           <p className="text-sm text-mist-300 max-w-2xl">
-            Ejecución local independiente, monitorización inteligente con alertas, automatizaciones y protección obligatoria mediante Poma Guardian.
+            Ejecución local independiente, gestor de modelos Ollama, monitorización inteligente con alertas, Poma Auto y protección obligatoria mediante Poma Guardian.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          {!ollamaStatus?.reachable && (
+          {!ollamaStatus?.reachable ? (
             <button
               type="button"
               onClick={() => void startOllama()}
@@ -77,6 +80,16 @@ export function HomeView() {
             >
               <Play className="h-4 w-4 text-emerald-400" />
               {startingOllama ? "Iniciando Ollama..." : "Ejecutar Ollama"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void stopOllama()}
+              disabled={stoppingOllama || !nativeReady}
+              className="poma-btn-danger"
+            >
+              <Square className="h-3.5 w-3.5" />
+              {stoppingOllama ? "Cerrando..." : "Cerrar Ollama"}
             </button>
           )}
           <button

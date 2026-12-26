@@ -5,10 +5,13 @@ import {
   Power,
   ShieldCheck,
   Trash2,
+  Upload,
+  Volume2,
   Workflow,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatShortError } from "../lib/format";
+import { playNotificationSound } from "../lib/sound";
 import { api } from "../lib/tauri";
 import type { AutomationCapabilityInfo, AutomationStep } from "../lib/types";
 import { useApp } from "../store/appStore";
@@ -58,9 +61,11 @@ export function AutomationsView() {
   const [thresholdMetric, setThresholdMetric] = useState<ThresholdMetric>("cpu");
   const [thresholdValue, setThresholdValue] = useState("85");
 
-  // Action & optional parameter
-  const [action, setAction] = useState<AutomationStep["action"]>("optimizer_scan");
+  // Action, optional parameter & per-automation notification sound
+  const [action, setAction] = useState<AutomationStep["action"]>("notify");
   const [param, setParam] = useState("");
+  const [soundMode, setSoundMode] = useState<"default" | "off" | "custom">("default");
+  const [soundPath, setSoundPath] = useState<string>("");
   const [creating, setCreating] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
 
@@ -91,6 +96,19 @@ export function AutomationsView() {
     return `threshold:${thresholdMetric}>${val}`;
   };
 
+  const handlePickAutomationMp3 = async () => {
+    try {
+      const src = await api.pickMp3FileDialog();
+      if (!src) return;
+      const stored = await api.importNotificationSound(src);
+      setSoundPath(stored);
+      setSoundMode("custom");
+      pushToast("success", `Sonido MP3 cargado: ${stored}`);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
   const handleCreate = async () => {
     if (!name.trim()) {
       pushToast("warning", "Pon un nombre a la regla de Poma Auto.");
@@ -103,16 +121,25 @@ export function AutomationsView() {
     setCreating(true);
     try {
       const triggerSpec = buildTriggerSpec();
+      const step: AutomationStep = {
+        action,
+        param: param.trim(),
+        ...(action === "notify"
+          ? { sound_mode: soundMode, sound_path: soundMode === "custom" ? soundPath : null }
+          : {}),
+      };
       await api.createAutomation(
         name.trim(),
         description.trim() || "Regla de Poma Auto gestionada bajo Poma Guardian",
         triggerSpec,
-        [{ action, param: param.trim() }],
+        [step],
         true
       );
       setName("");
       setDescription("");
       setParam("");
+      setSoundMode("default");
+      setSoundPath("");
       pushToast("success", "Regla de Poma Auto creada y activada.");
       await load();
     } catch (err) {
@@ -325,6 +352,48 @@ export function AutomationsView() {
               placeholder={paramPlaceholder}
               className="poma-input text-xs"
             />
+          )}
+
+          {action === "notify" && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/10 bg-obsidian-900/60 px-3 py-2 text-xs">
+              <div className="flex items-center gap-2 text-mist-300">
+                <Volume2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <span>Sonido de esta notificación:</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={soundMode}
+                  onChange={(e) => setSoundMode(e.target.value as "default" | "off" | "custom")}
+                  className="poma-input !w-auto !py-1 !text-2xs"
+                >
+                  <option value="default">Predeterminado</option>
+                  <option value="off">Desactivado (silencio)</option>
+                  <option value="custom">Personalizado (.mp3)</option>
+                </select>
+                {soundMode === "custom" && (
+                  <button
+                    type="button"
+                    disabled={!nativeReady}
+                    onClick={() => void handlePickAutomationMp3()}
+                    className="poma-btn-secondary !py-1 !px-2.5 !text-2xs"
+                  >
+                    <Upload className="h-3 w-3 text-emerald-400" />
+                    {soundPath ? soundPath : "Subir .mp3"}
+                  </button>
+                )}
+                {soundMode !== "off" && (
+                  <button
+                    type="button"
+                    onClick={() => void playNotificationSound(soundMode, soundPath)}
+                    className="poma-btn-secondary !py-1 !px-2 !text-2xs"
+                    title="Probar sonido"
+                  >
+                    <Play className="h-3 w-3" />
+                    Probar
+                  </button>
+                )}
+              </div>
+            </div>
           )}
         </div>
 

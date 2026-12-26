@@ -3,26 +3,31 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  ExternalLink,
+  FolderSearch,
   HardDrive,
   MemoryStick,
   Monitor,
   Pause,
   Play,
   RefreshCw,
+  Square,
   Thermometer,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { MetricSparkline } from "../components/MetricSparkline";
-import { formatBytes, formatUptime } from "../lib/format";
+import { formatBytes, formatShortError, formatUptime } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { SystemSnapshot } from "../lib/types";
+import type { LhmStatus, SystemSnapshot } from "../lib/types";
 import { useApp } from "../store/appStore";
 
 const MAX_POINTS = 36;
 
 export function SystemView() {
-  const { monitoringIntervalMs, setMonitoringIntervalMs, nativeReady, systemAlerts, setSystemAlerts } = useApp();
+  const { monitoringIntervalMs, setMonitoringIntervalMs, nativeReady, systemAlerts, setSystemAlerts, pushToast } = useApp();
   const [snap, setSnap] = useState<SystemSnapshot | null>(null);
+  const [lhmStatus, setLhmStatus] = useState<LhmStatus | null>(null);
+  const [lhmBusy, setLhmBusy] = useState(false);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [cpuTempHistory, setCpuTempHistory] = useState<number[]>([]);
   const [ramHistory, setRamHistory] = useState<number[]>([]);
@@ -37,6 +42,16 @@ export function SystemView() {
 
   const [paused, setPaused] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const refreshLhm = useCallback(async () => {
+    if (!nativeReady) return;
+    try {
+      const st = await api.getLhmStatus();
+      setLhmStatus(st);
+    } catch {
+      // ignore
+    }
+  }, [nativeReady]);
 
   const poll = useCallback(
     async (withSoftware = false) => {
@@ -79,7 +94,8 @@ export function SystemView() {
 
   useEffect(() => {
     void poll(true);
-  }, [poll]);
+    void refreshLhm();
+  }, [poll, refreshLhm]);
 
   useEffect(() => {
     if (paused || !nativeReady) return;
@@ -90,6 +106,47 @@ export function SystemView() {
     }, monitoringIntervalMs);
     return () => window.clearInterval(id);
   }, [paused, monitoringIntervalMs, poll, nativeReady]);
+
+  const handleStartLhm = async () => {
+    setLhmBusy(true);
+    try {
+      const msg = await api.startLhmService();
+      pushToast("success", msg);
+      window.setTimeout(() => {
+        void refreshLhm();
+        void poll(false);
+      }, 2500);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    } finally {
+      setLhmBusy(false);
+    }
+  };
+
+  const handleStopLhm = async () => {
+    setLhmBusy(true);
+    try {
+      const msg = await api.stopLhmService();
+      pushToast("info", msg);
+      await refreshLhm();
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    } finally {
+      setLhmBusy(false);
+    }
+  };
+
+  const handleLocateLhm = async () => {
+    try {
+      const picked = await api.pickLhmExeDialog();
+      if (picked) {
+        pushToast("success", "Ubicación de LibreHardwareMonitor guardada.");
+        await refreshLhm();
+      }
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
 
   const cpuAlert = systemAlerts.find((a) => a.component === "cpu");
   const ramAlert = systemAlerts.find((a) => a.component === "ram");
@@ -115,6 +172,85 @@ export function SystemView() {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {/* LibreHardwareMonitor status / download / start / stop */}
+      {nativeReady && lhmStatus && (
+        <div
+          className={`poma-panel px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+            !lhmStatus.installed ? "border-amber-500/35 bg-amber-950/15" : ""
+          }`}
+        >
+          {!lhmStatus.installed ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void api.openExternalUrl(lhmStatus.download_url)}
+                className="flex items-center gap-2.5 text-left group min-w-0 flex-1"
+              >
+                <Thermometer className="h-4 w-4 text-amber-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-amber-200 group-hover:text-amber-100 flex items-center gap-1.5">
+                    LibreHardwareMonitor no está instalado — Toca aquí para descargarlo
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  </div>
+                  <div className="text-2xs text-mist-400">
+                    Permite leer temperaturas reales de CPU/RAM en Windows sin dar permisos permanentes de administrador a Poma AI.
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLocateLhm()}
+                className="poma-btn-secondary !py-1.5 !text-2xs shrink-0"
+                title="Si ya lo descargaste en otra carpeta, selecciona LibreHardwareMonitor.exe"
+              >
+                <FolderSearch className="h-3.5 w-3.5 text-emerald-400" />
+                Ya lo tengo (ubicar .exe)
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2.5 text-xs">
+                <Thermometer className="h-4 w-4 text-emerald-400 shrink-0" />
+                <div>
+                  <div className="font-medium text-mist-100">
+                    LibreHardwareMonitor{" "}
+                    <span className={lhmStatus.running ? "text-emerald-300" : "text-mist-400"}>
+                      ({lhmStatus.running ? "En ejecución" : "Detenido"})
+                    </span>
+                  </div>
+                  <div className="text-2xs text-mist-400">
+                    Control directo de sensores térmicos reales de CPU/RAM.
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {!lhmStatus.running ? (
+                  <button
+                    type="button"
+                    disabled={lhmBusy}
+                    onClick={() => void handleStartLhm()}
+                    className="poma-btn-primary !py-1.5 !text-xs"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {lhmBusy ? "Iniciando..." : "Ejecutar LibreHardwareMonitor"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={lhmBusy}
+                    onClick={() => void handleStopLhm()}
+                    className="poma-btn-danger !py-1.5 !text-xs"
+                  >
+                    <Square className="h-3 w-3" />
+                    {lhmBusy ? "Cerrando..." : "Cerrar LibreHardwareMonitor"}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -154,7 +290,10 @@ export function SystemView() {
           </button>
           <button
             type="button"
-            onClick={() => void poll(true)}
+            onClick={() => {
+              void poll(true);
+              void refreshLhm();
+            }}
             disabled={loading}
             className="poma-btn-secondary !py-1.5 !text-xs"
           >

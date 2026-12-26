@@ -8,13 +8,17 @@ use crate::error::PomaResult;
 use crate::files::{FileEntry, FileReadResult, FilesService, ProjectAnalysis};
 use crate::guardian::{GuardianEngine, PendingAuthorization};
 use crate::optimizer::{analyze_snapshot, OptimizationFinding};
+use crate::providers::ollama::{OllamaProvider, OllamaPullManager, OllamaPullProgress};
 use crate::providers::registry::{ExternalProviderDescriptor, ProviderRegistry};
 use crate::providers::{ModelInfo, ProviderStatus};
-use crate::system::{SystemMonitor, SystemSnapshot};
+use crate::system::{LhmStatus, SystemMonitor, SystemSnapshot};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
 
 pub struct AppState {
     pub db: Arc<Database>,
@@ -24,6 +28,8 @@ pub struct AppState {
     pub files: Arc<FilesService>,
     pub system: Arc<SystemMonitor>,
     pub automations: Arc<AutomationsService>,
+    pub ollama_pulls: Arc<OllamaPullManager>,
+    pub app_data_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,10 +159,17 @@ pub fn create_conversation(
     provider_id: String,
     model_id: String,
     project_id: Option<String>,
+    folder_id: Option<String>,
 ) -> PomaResult<ConversationRecord> {
-    state
-        .chat
-        .create_conversation(title, provider_id, model_id, project_id)
+    let t = title.unwrap_or_else(|| "Nueva conversación".to_string());
+    state.db.create_conversation_in_folder(
+        &t,
+        &provider_id,
+        &model_id,
+        "",
+        project_id.as_deref(),
+        folder_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -568,4 +581,266 @@ pub async fn install_update(
 #[tauri::command]
 pub fn relaunch_app(app: AppHandle) {
     app.restart();
+}
+
+// --- v0.4.0 Ollama Stop & Model Manager ---
+#[tauri::command]
+pub async fn stop_ollama_service() -> PomaResult<String> {
+    OllamaProvider::stop_local_service().await
+}
+
+#[tauri::command]
+pub async fn pull_ollama_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_name: String,
+) -> PomaResult<OllamaPullProgress> {
+    let base_url = state
+        .db
+        .get_provider("ollama-local")?
+        .map(|p| p.base_url)
+        .unwrap_or_else(|| "http://localhost:11434".into());
+    state
+        .ollama_pulls
+        .pull_model(&app, &base_url, &model_name)
+        .await
+}
+
+#[tauri::command]
+pub fn pause_ollama_pull(state: State<'_, AppState>, model_name: String) -> bool {
+    state.ollama_pulls.pause(&model_name)
+}
+
+#[tauri::command]
+pub fn cancel_ollama_pull(state: State<'_, AppState>, model_name: String) -> bool {
+    state.ollama_pulls.cancel(&model_name)
+}
+
+#[tauri::command]
+pub async fn delete_ollama_model(
+    state: State<'_, AppState>,
+    model_name: String,
+) -> PomaResult<String> {
+    let base_url = state
+        .db
+        .get_provider("ollama-local")?
+        .map(|p| p.base_url)
+        .unwrap_or_else(|| "http://localhost:11434".into());
+    let msg = OllamaProvider::delete_local_model(&base_url, &model_name).await?;
+    let hash = crate::guardian::policy::compute_operation_hash(
+        "ollama",
+        "delete_model",
+        &model_name,
+        &serde_json::json!({ "model": model_name }).to_string(),
+    );
+    let _ = state.db.insert_audit(
+        "user",
+        "ollama",
+        "delete_model",
+        Some(&model_name),
+        &hash,
+        "medium",
+        "executed",
+        &msg,
+        None,
+        None,
+    );
+    Ok(msg)
+}
+
+// --- v0.4.0 Nested Project Folders ---
+#[tauri::command]
+pub fn list_project_folders(state: State<'_, AppState>) -> PomaResult<Vec<crate::db::ProjectFolder>> {
+    state.db.list_project_folders()
+}
+
+#[tauri::command]
+pub fn create_project_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+) -> PomaResult<crate::db::ProjectFolder> {
+    state.db.create_project_folder(&project_id, &name)
+}
+
+#[tauri::command]
+pub fn rename_project_folder(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> PomaResult<()> {
+    state.db.rename_project_folder(&id, &name)
+}
+
+#[tauri::command]
+pub fn delete_project_folder(state: State<'_, AppState>, id: String) -> PomaResult<()> {
+    state.db.delete_project_folder(&id)
+}
+
+#[tauri::command]
+pub fn move_conversation_to_folder(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    project_id: Option<String>,
+    folder_id: Option<String>,
+) -> PomaResult<()> {
+    state
+        .db
+        .set_conversation_folder(&conversation_id, project_id.as_deref(), folder_id.as_deref())
+}
+
+// --- v0.4.0 LibreHardwareMonitor Lifecycle ---
+#[tauri::command]
+pub async fn get_lhm_status(state: State<'_, AppState>) -> PomaResult<LhmStatus> {
+    let custom = state.db.get_setting("lhm_exe_path")?.unwrap_or_default();
+    tokio::task::spawn_blocking(move || crate::system::get_lhm_status(Some(&custom)))
+        .await
+        .map_err(|e| crate::error::PomaError::Io(format!("Task error: {e}")))
+}
+
+#[tauri::command]
+pub async fn start_lhm_service(state: State<'_, AppState>) -> PomaResult<String> {
+    let custom = state.db.get_setting("lhm_exe_path")?.unwrap_or_default();
+    tokio::task::spawn_blocking(move || crate::system::start_lhm_service(Some(&custom)))
+        .await
+        .map_err(|e| crate::error::PomaError::Io(format!("Task error: {e}")))?
+}
+
+#[tauri::command]
+pub async fn stop_lhm_service() -> PomaResult<String> {
+    tokio::task::spawn_blocking(crate::system::stop_lhm_service)
+        .await
+        .map_err(|e| crate::error::PomaError::Io(format!("Task error: {e}")))?
+}
+
+#[tauri::command]
+pub async fn pick_lhm_exe_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> PomaResult<Option<String>> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Seleccionar LibreHardwareMonitor.exe")
+            .add_filter("Ejecutable Windows", &["exe"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| crate::error::PomaError::Io(format!("Dialog error: {e}")))?;
+
+    if let Some(fp) = picked {
+        if let Ok(path) = fp.into_path() {
+            let s = path.to_string_lossy().to_string();
+            state.db.set_setting("lhm_exe_path", &s)?;
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
+// --- v0.4.0 Native Dialogs & Custom MP3 Notification Sounds ---
+#[tauri::command]
+pub async fn pick_folder_dialog(app: AppHandle) -> PomaResult<Option<String>> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Seleccionar carpeta para Poma Guardian")
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| crate::error::PomaError::Io(format!("Dialog error: {e}")))?;
+
+    if let Some(fp) = picked {
+        if let Ok(path) = fp.into_path() {
+            return Ok(Some(path.to_string_lossy().to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn pick_mp3_file_dialog(app: AppHandle) -> PomaResult<Option<String>> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Seleccionar sonido de notificación (.mp3)")
+            .add_filter("Audio MP3", &["mp3"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| crate::error::PomaError::Io(format!("Dialog error: {e}")))?;
+
+    if let Some(fp) = picked {
+        if let Ok(path) = fp.into_path() {
+            return Ok(Some(path.to_string_lossy().to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn import_notification_sound(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> PomaResult<String> {
+    let src = std::path::PathBuf::from(source_path.trim());
+    if !src.exists() || !src.is_file() {
+        return Err(crate::error::PomaError::NotFound(
+            "El archivo de audio seleccionado no existe.".into(),
+        ));
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if ext != "mp3" {
+        return Err(crate::error::PomaError::Validation(
+            "Solo se admiten archivos .mp3 para sonidos de notificación.".into(),
+        ));
+    }
+    let meta = std::fs::metadata(&src)?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err(crate::error::PomaError::Validation(
+            "El archivo .mp3 supera el límite de 8 MB.".into(),
+        ));
+    }
+    let sounds_dir = state.app_data_dir.join("sounds");
+    std::fs::create_dir_all(&sounds_dir)?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sonido")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(24)
+        .collect::<String>();
+    let stored_name = format!(
+        "{}-{}.mp3",
+        if stem.is_empty() { "sonido" } else { &stem },
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    let dest = sounds_dir.join(&stored_name);
+    std::fs::copy(&src, &dest)?;
+    Ok(stored_name)
+}
+
+#[tauri::command]
+pub fn load_sound_data_url(
+    state: State<'_, AppState>,
+    stored_name: String,
+) -> PomaResult<String> {
+    let clean = std::path::Path::new(stored_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| crate::error::PomaError::Validation("Nombre de sonido inválido.".into()))?;
+    let path = state.app_data_dir.join("sounds").join(clean);
+    if !path.exists() {
+        return Err(crate::error::PomaError::NotFound(
+            "Archivo de sonido no encontrado.".into(),
+        ));
+    }
+    let bytes = std::fs::read(&path)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:audio/mpeg;base64,{b64}"))
 }

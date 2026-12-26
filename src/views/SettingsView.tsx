@@ -6,11 +6,16 @@ import {
   Play,
   RefreshCw,
   Shield,
+  Square,
   Trash2,
+  Upload,
+  Volume2,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { formatBytes, formatShortError } from "../lib/format";
+import { OllamaModelManager } from "../components/OllamaModelManager";
+import { formatShortError } from "../lib/format";
+import { playNotificationSound } from "../lib/sound";
 import { api } from "../lib/tauri";
 import type { ToolPermission } from "../lib/types";
 import { useApp } from "../store/appStore";
@@ -19,14 +24,13 @@ export function SettingsView() {
   const {
     nativeReady,
     ollamaStatus,
-    models,
     externalAdapters,
-    selectedModelId,
-    selectModel,
     refreshDiscovery,
     discovering,
     startingOllama,
+    stoppingOllama,
     startOllama,
+    stopOllama,
     monitoringIntervalMs,
     setMonitoringIntervalMs,
     pushToast,
@@ -37,9 +41,11 @@ export function SettingsView() {
   const [permissions, setPermissions] = useState<ToolPermission[]>([]);
   const [wipeConfirm, setWipeConfirm] = useState(false);
 
-  // v0.3.0 Poma Vigilance unified toggle + alert thresholds
+  // Poma Vigilance unified toggle + notification sound + alert thresholds
   const [vigilance, setVigilance] = useState(false);
   const [bgIntervalMs, setBgIntervalMs] = useState(15000);
+  const [vigilanceSoundMode, setVigilanceSoundMode] = useState<"default" | "off" | "custom">("default");
+  const [vigilanceSoundPath, setVigilanceSoundPath] = useState("");
   const [cpuUsageThr, setCpuUsageThr] = useState("90");
   const [cpuTempThr, setCpuTempThr] = useState("85");
   const [ramUsageThr, setRamUsageThr] = useState("90");
@@ -60,6 +66,9 @@ export function SettingsView() {
       setPermissions(perms);
       setVigilance(settings.background_monitoring_enabled === "true");
       setBgIntervalMs(Number(settings.background_interval_ms || "15000"));
+      const sm = settings.vigilance_sound_mode;
+      setVigilanceSoundMode(sm === "off" || sm === "custom" ? sm : "default");
+      setVigilanceSoundPath(settings.vigilance_sound_path || "");
       setCpuUsageThr(settings.alert_cpu_usage_pct || "90");
       setCpuTempThr(settings.alert_cpu_temp_c || "85");
       setRamUsageThr(settings.alert_ram_usage_pct || "90");
@@ -74,6 +83,23 @@ export function SettingsView() {
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  const handlePickVigilanceMp3 = async () => {
+    try {
+      const src = await api.pickMp3FileDialog();
+      if (!src) return;
+      const stored = await api.importNotificationSound(src);
+      setVigilanceSoundPath(stored);
+      setVigilanceSoundMode("custom");
+      await Promise.all([
+        api.setSetting("vigilance_sound_mode", "custom"),
+        api.setSetting("vigilance_sound_path", stored),
+      ]);
+      pushToast("success", `Sonido de Poma Vigilance actualizado: ${stored}`);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
 
   const handleToggleVigilance = async (next: boolean) => {
     setVigilance(next);
@@ -210,15 +236,27 @@ export function SettingsView() {
             placeholder="http://localhost:11434"
             className="poma-input font-mono text-xs flex-1"
           />
-          <button
-            type="button"
-            disabled={!nativeReady || startingOllama}
-            onClick={() => void startOllama()}
-            className="poma-btn-secondary !text-xs shrink-0"
-          >
-            <Play className="h-3.5 w-3.5 text-emerald-400" />
-            {startingOllama ? "Iniciando..." : "Ejecutar Ollama"}
-          </button>
+          {!ollamaStatus?.reachable ? (
+            <button
+              type="button"
+              disabled={!nativeReady || startingOllama}
+              onClick={() => void startOllama()}
+              className="poma-btn-secondary !text-xs shrink-0"
+            >
+              <Play className="h-3.5 w-3.5 text-emerald-400" />
+              {startingOllama ? "Iniciando..." : "Ejecutar Ollama"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!nativeReady || stoppingOllama}
+              onClick={() => void stopOllama()}
+              className="poma-btn-danger !text-xs shrink-0"
+            >
+              <Square className="h-3 w-3" />
+              {stoppingOllama ? "Cerrando..." : "Cerrar Ollama"}
+            </button>
+          )}
           <button
             type="button"
             disabled={!nativeReady || discovering}
@@ -252,41 +290,7 @@ export function SettingsView() {
           </div>
         )}
 
-        <div className="space-y-2 pt-1">
-          <div className="text-xs font-medium text-mist-300">
-            Modelos detectados ({models.length})
-          </div>
-          {models.length === 0 ? (
-            <p className="text-xs text-mist-500">
-              No se detectaron modelos locales todavía.
-            </p>
-          ) : (
-            <div className="divide-y divide-emerald-500/10 rounded-lg border border-emerald-500/10 bg-obsidian-950 overflow-hidden">
-              {models.map((m) => (
-                <div key={m.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
-                  <div className="min-w-0">
-                    <div className="font-medium text-mist-100">{m.name}</div>
-                    <div className="font-mono text-2xs text-mist-400">
-                      {m.id} · {formatBytes(m.size_bytes)}
-                      {m.loaded ? " · En memoria" : ""}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void selectModel(m.provider_id, m.id)}
-                    className={
-                      selectedModelId === m.id
-                        ? "poma-badge bg-emerald-500/20 text-emerald-300 border border-emerald-500/35"
-                        : "poma-btn-secondary !py-1 !px-2.5 !text-2xs"
-                    }
-                  >
-                    {selectedModelId === m.id ? "Predeterminado" : "Usar modelo"}
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <OllamaModelManager />
       </section>
 
       {/* External Provider Interfaces */}
@@ -388,27 +392,78 @@ export function SettingsView() {
           </label>
 
           {vigilance && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-obsidian-950/40 px-3.5 py-2.5 border border-emerald-500/10">
-              <div>
-                <div className="text-mist-200 font-medium">Frecuencia en segundo plano</div>
-                <div className="text-2xs text-mist-400">
-                  Recomendado 15–30 segundos para consumo de CPU prácticamente nulo.
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-obsidian-950/40 px-3.5 py-2.5 border border-emerald-500/10">
+                <div>
+                  <div className="text-mist-200 font-medium">Frecuencia en segundo plano</div>
+                  <div className="text-2xs text-mist-400">
+                    Recomendado 15–30 segundos para consumo de CPU prácticamente nulo.
+                  </div>
+                </div>
+                <select
+                  value={bgIntervalMs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setBgIntervalMs(v);
+                    void handleSaveSetting("background_interval_ms", String(v));
+                  }}
+                  className="poma-input !w-auto !py-1.5 !text-xs"
+                >
+                  <option value={10000}>Cada 10 segundos</option>
+                  <option value={15000}>Cada 15 segundos (recomendado)</option>
+                  <option value={30000}>Cada 30 segundos</option>
+                  <option value={60000}>Cada 60 segundos</option>
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-obsidian-950/40 px-3.5 py-2.5 border border-emerald-500/10">
+                <div className="flex items-start gap-2">
+                  <Volume2 className="h-4 w-4 text-emerald-400 mt-0.5 shrink-0" />
+                  <div>
+                    <div className="text-mist-200 font-medium">Sonido de aviso de Poma Vigilance</div>
+                    <div className="text-2xs text-mist-400">
+                      Usa el tono predeterminado, desactívalo o sube tu propio archivo .mp3.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={vigilanceSoundMode}
+                    onChange={(e) => {
+                      const next = e.target.value as "default" | "off" | "custom";
+                      setVigilanceSoundMode(next);
+                      void handleSaveSetting("vigilance_sound_mode", next);
+                    }}
+                    className="poma-input !w-auto !py-1.5 !text-xs"
+                  >
+                    <option value="default">Predeterminado</option>
+                    <option value="off">Desactivado (silencio)</option>
+                    <option value="custom">Personalizado (.mp3)</option>
+                  </select>
+                  {vigilanceSoundMode === "custom" && (
+                    <button
+                      type="button"
+                      disabled={!nativeReady}
+                      onClick={() => void handlePickVigilanceMp3()}
+                      className="poma-btn-secondary !py-1.5 !px-2.5 !text-2xs"
+                    >
+                      <Upload className="h-3.5 w-3.5 text-emerald-400" />
+                      {vigilanceSoundPath ? vigilanceSoundPath : "Subir .mp3"}
+                    </button>
+                  )}
+                  {vigilanceSoundMode !== "off" && (
+                    <button
+                      type="button"
+                      onClick={() => void playNotificationSound(vigilanceSoundMode, vigilanceSoundPath)}
+                      className="poma-btn-secondary !py-1.5 !px-2.5 !text-2xs"
+                      title="Probar sonido de Poma Vigilance"
+                    >
+                      <Play className="h-3 w-3" />
+                      Probar
+                    </button>
+                  )}
                 </div>
               </div>
-              <select
-                value={bgIntervalMs}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setBgIntervalMs(v);
-                  void handleSaveSetting("background_interval_ms", String(v));
-                }}
-                className="poma-input !w-auto !py-1.5 !text-xs"
-              >
-                <option value={10000}>Cada 10 segundos</option>
-                <option value={15000}>Cada 15 segundos (recomendado)</option>
-                <option value={30000}>Cada 30 segundos</option>
-                <option value={60000}>Cada 60 segundos</option>
-              </select>
             </div>
           )}
 

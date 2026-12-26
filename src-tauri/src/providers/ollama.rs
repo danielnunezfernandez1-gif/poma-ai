@@ -6,11 +6,308 @@ use crate::providers::{
 use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
+
+/// Control state for an active Ollama pull stream: 0 = running, 1 = paused, 2 = cancelled.
+const PULL_RUNNING: u8 = 0;
+const PULL_PAUSED: u8 = 1;
+const PULL_CANCELLED: u8 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OllamaPullProgress {
+    pub model: String,
+    pub status: String,
+    pub completed: u64,
+    pub total: u64,
+    pub percent: Option<u8>,
+    pub done: bool,
+    pub paused: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaPullChunk {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    completed: Option<u64>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+pub struct OllamaPullManager {
+    active: Mutex<HashMap<String, Arc<AtomicU8>>>,
+}
+
+impl Default for OllamaPullManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OllamaPullManager {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn pause(&self, model: &str) -> bool {
+        if let Ok(guard) = self.active.lock() {
+            if let Some(flag) = guard.get(model) {
+                flag.store(PULL_PAUSED, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cancel(&self, model: &str) -> bool {
+        if let Ok(guard) = self.active.lock() {
+            if let Some(flag) = guard.get(model) {
+                flag.store(PULL_CANCELLED, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn pull_model(
+        &self,
+        app: &AppHandle,
+        base_url: &str,
+        model_name: &str,
+    ) -> PomaResult<OllamaPullProgress> {
+        let model = model_name.trim().to_string();
+        if model.is_empty() {
+            return Err(PomaError::Validation("Indica el nombre del modelo a instalar.".into()));
+        }
+        let cleaned = normalize_url(base_url)?;
+        let flag = Arc::new(AtomicU8::new(PULL_RUNNING));
+        if let Ok(mut guard) = self.active.lock() {
+            guard.insert(model.clone(), flag.clone());
+        }
+
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()?;
+
+        let emit = |p: &OllamaPullProgress| {
+            let _ = app.emit("poma://ollama-pull-progress", p);
+        };
+
+        let start_progress = OllamaPullProgress {
+            model: model.clone(),
+            status: "Conectando con Ollama...".into(),
+            completed: 0,
+            total: 0,
+            percent: Some(0),
+            done: false,
+            paused: false,
+            cancelled: false,
+            error: None,
+        };
+        emit(&start_progress);
+
+        let resp = client
+            .post(format!("{cleaned}/api/pull"))
+            .json(&serde_json::json!({ "name": model, "stream": true }))
+            .send()
+            .await;
+
+        let resp = match resp {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let code = r.status();
+                let body = r.text().await.unwrap_or_default();
+                if let Ok(mut guard) = self.active.lock() {
+                    guard.remove(&model);
+                }
+                let err_msg = format!("Ollama devolvió HTTP {code}: {body}");
+                let p = OllamaPullProgress {
+                    model: model.clone(),
+                    status: "Error".into(),
+                    completed: 0,
+                    total: 0,
+                    percent: None,
+                    done: true,
+                    paused: false,
+                    cancelled: false,
+                    error: Some(err_msg.clone()),
+                };
+                emit(&p);
+                return Err(PomaError::Provider {
+                    provider: "ollama".into(),
+                    message: err_msg,
+                });
+            }
+            Err(e) => {
+                if let Ok(mut guard) = self.active.lock() {
+                    guard.remove(&model);
+                }
+                let err_msg = format!("No se pudo conectar con Ollama: {e}");
+                let p = OllamaPullProgress {
+                    model: model.clone(),
+                    status: "Error".into(),
+                    completed: 0,
+                    total: 0,
+                    percent: None,
+                    done: true,
+                    paused: false,
+                    cancelled: false,
+                    error: Some(err_msg.clone()),
+                };
+                emit(&p);
+                return Err(PomaError::Provider {
+                    provider: "ollama".into(),
+                    message: err_msg,
+                });
+            }
+        };
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut last_completed = 0u64;
+        let mut last_total = 0u64;
+        let mut last_percent: Option<u8> = Some(0);
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        while let Some(chunk_res) = stream.next().await {
+            let state = flag.load(Ordering::SeqCst);
+            if state == PULL_PAUSED || state == PULL_CANCELLED {
+                let paused = state == PULL_PAUSED;
+                let p = OllamaPullProgress {
+                    model: model.clone(),
+                    status: if paused {
+                        "Descarga pausada (puedes reanudar desde donde se quedó)".into()
+                    } else {
+                        "Descarga cancelada".into()
+                    },
+                    completed: last_completed,
+                    total: last_total,
+                    percent: last_percent,
+                    done: true,
+                    paused,
+                    cancelled: !paused,
+                    error: None,
+                };
+                emit(&p);
+                if let Ok(mut guard) = self.active.lock() {
+                    guard.remove(&model);
+                }
+                return Ok(p);
+            }
+
+            let bytes = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let p = OllamaPullProgress {
+                        model: model.clone(),
+                        status: "Error de red".into(),
+                        completed: last_completed,
+                        total: last_total,
+                        percent: last_percent,
+                        done: true,
+                        paused: false,
+                        cancelled: false,
+                        error: Some(e.to_string()),
+                    };
+                    emit(&p);
+                    if let Ok(mut guard) = self.active.lock() {
+                        guard.remove(&model);
+                    }
+                    return Err(PomaError::Network(e.to_string()));
+                }
+            };
+
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_string();
+                line_buf.drain(..=pos);
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<OllamaPullChunk>(&line) {
+                    if let Some(err) = ev.error {
+                        let p = OllamaPullProgress {
+                            model: model.clone(),
+                            status: "Error".into(),
+                            completed: last_completed,
+                            total: last_total,
+                            percent: last_percent,
+                            done: true,
+                            paused: false,
+                            cancelled: false,
+                            error: Some(err.clone()),
+                        };
+                        emit(&p);
+                        if let Ok(mut guard) = self.active.lock() {
+                            guard.remove(&model);
+                        }
+                        return Err(PomaError::Provider {
+                            provider: "ollama".into(),
+                            message: err,
+                        });
+                    }
+                    if let Some(t) = ev.total {
+                        if t > 0 {
+                            last_total = t;
+                        }
+                    }
+                    if let Some(c) = ev.completed {
+                        last_completed = c;
+                    }
+                    if last_total > 0 {
+                        last_percent = Some(((last_completed.min(last_total) * 100) / last_total) as u8);
+                    }
+                    let is_success = ev.status.eq_ignore_ascii_case("success");
+                    if is_success || last_emit.elapsed() >= Duration::from_millis(120) {
+                        last_emit = Instant::now();
+                        emit(&OllamaPullProgress {
+                            model: model.clone(),
+                            status: if is_success { "Instalado correctamente".into() } else { ev.status },
+                            completed: last_completed,
+                            total: last_total,
+                            percent: if is_success { Some(100) } else { last_percent },
+                            done: is_success,
+                            paused: false,
+                            cancelled: false,
+                            error: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&model);
+        }
+
+        let final_progress = OllamaPullProgress {
+            model,
+            status: "Instalado correctamente".into(),
+            completed: last_total.max(last_completed),
+            total: last_total.max(last_completed),
+            percent: Some(100),
+            done: true,
+            paused: false,
+            cancelled: false,
+            error: None,
+        };
+        emit(&final_progress);
+        Ok(final_progress)
+    }
+}
 
 pub struct OllamaProvider {
     id: String,
@@ -206,7 +503,61 @@ impl OllamaProvider {
             }
         }
 
-        Ok("Se lanzó el proceso de Ollama; puede tardar unos segundos adicionales en responder.".to_string())
+        Ok("Se lanzó el proceso de Ollama en segundo plano; puede tardar unos segundos adicionales en responder.".to_string())
+    }
+
+    pub async fn stop_local_service() -> PomaResult<String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            for img in ["ollama.exe", "ollama app.exe", "ollama_llama_server.exe"] {
+                let mut cmd = std::process::Command::new("taskkill");
+                cmd.args(["/F", "/IM", img, "/T"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x08000000);
+                let _ = cmd.output();
+            }
+            return Ok("Servicio de Ollama detenido.".to_string());
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = std::process::Command::new("pkill")
+                .args(["-f", "ollama serve"])
+                .output();
+            Ok("Servicio de Ollama detenido.".to_string())
+        }
+    }
+
+    pub async fn delete_local_model(base_url: &str, model_name: &str) -> PomaResult<String> {
+        let model = model_name.trim();
+        if model.is_empty() {
+            return Err(PomaError::Validation("Indica el modelo a eliminar.".into()));
+        }
+        let cleaned = normalize_url(base_url)?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+
+        let resp = client
+            .delete(format!("{cleaned}/api/delete"))
+            .json(&serde_json::json!({ "name": model }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(PomaError::Provider {
+                provider: "ollama".into(),
+                message: format!("No se pudo eliminar '{model}' (HTTP {code}): {body}"),
+            });
+        }
+
+        Ok(format!("Modelo '{model}' eliminado correctamente de Ollama."))
     }
 
     async fn fetch_capabilities(&self, model_name: &str) -> ModelCapabilities {

@@ -693,6 +693,133 @@ fn collect_software_summary() -> SoftwareSummary {
     }
 }
 
+pub const LHM_DOWNLOAD_URL: &str =
+    "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LhmStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub exe_path: Option<String>,
+    pub download_url: String,
+}
+
+fn find_lhm_exe(custom_path: Option<&str>) -> Option<String> {
+    if let Some(p) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if std::path::Path::new(p).exists() {
+            return Some(p.to_string());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(format!("{local_app}\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+            candidates.push(format!("{local_app}\\Programs\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(format!("{pf}\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(format!("{pf86}\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            candidates.push(format!("{profile}\\Downloads\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+            candidates.push(format!("{profile}\\Desktop\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+            candidates.push(format!("{profile}\\LibreHardwareMonitor\\LibreHardwareMonitor.exe"));
+        }
+        candidates.push("C:\\Tools\\LibreHardwareMonitor\\LibreHardwareMonitor.exe".into());
+        candidates.push("C:\\Herramientas\\LibreHardwareMonitor\\LibreHardwareMonitor.exe".into());
+        candidates.push("C:\\LibreHardwareMonitor\\LibreHardwareMonitor.exe".into());
+
+        for c in candidates {
+            if std::path::Path::new(&c).exists() {
+                return Some(c);
+            }
+        }
+    }
+
+    None
+}
+
+fn is_lhm_running() -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.processes().values().any(|p| {
+        let name = p.name().to_string_lossy().to_lowercase();
+        name.contains("librehardwaremonitor") || name.contains("openhardwaremonitor")
+    })
+}
+
+pub fn get_lhm_status(custom_path: Option<&str>) -> LhmStatus {
+    let exe_path = find_lhm_exe(custom_path);
+    let running = is_lhm_running();
+    LhmStatus {
+        installed: exe_path.is_some() || running,
+        running,
+        exe_path,
+        download_url: LHM_DOWNLOAD_URL.to_string(),
+    }
+}
+
+pub fn start_lhm_service(custom_path: Option<&str>) -> crate::error::PomaResult<String> {
+    if is_lhm_running() {
+        return Ok("LibreHardwareMonitor ya estaba en ejecución.".to_string());
+    }
+    let Some(exe) = find_lhm_exe(custom_path) else {
+        return Err(crate::error::PomaError::NotFound(
+            "No se encontró LibreHardwareMonitor.exe en tu equipo. Descárgalo o selecciona su ubicación.".into(),
+        ));
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let escaped = exe.replace('\'', "''");
+        let ps = format!("Start-Process -FilePath '{escaped}' -Verb RunAs -WindowStyle Minimized");
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000);
+        cmd.spawn()
+            .map_err(|e| crate::error::PomaError::Io(format!("No se pudo iniciar LibreHardwareMonitor: {e}")))?;
+        Ok("Iniciando LibreHardwareMonitor (acepta el aviso de permisos si Windows lo solicita).".to_string())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe;
+        Err(crate::error::PomaError::Validation(
+            "LibreHardwareMonitor solo está disponible en Windows.".into(),
+        ))
+    }
+}
+
+pub fn stop_lhm_service() -> crate::error::PomaResult<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        for img in ["LibreHardwareMonitor.exe", "OpenHardwareMonitor.exe"] {
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.args(["/F", "/IM", img, "/T"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x08000000);
+            let _ = cmd.output();
+        }
+        Ok("LibreHardwareMonitor cerrado.".to_string())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok("LibreHardwareMonitor no está disponible en esta plataforma.".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

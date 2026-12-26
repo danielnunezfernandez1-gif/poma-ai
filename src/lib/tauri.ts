@@ -18,11 +18,15 @@ import type {
   FileEntry,
   FileReadResult,
   FolderAccessRequestRecord,
+  LhmStatus,
   MessageRecord,
+  OllamaPullProgress,
   OptimizationFinding,
   OptimizerFixResult,
   PendingAuthorization,
+  PlaySoundEvent,
   ProjectAnalysis,
+  ProjectFolder,
   ProviderConfig,
   SystemAlert,
   SystemSnapshot,
@@ -58,31 +62,55 @@ export const api = {
   selectDefaultModel: (providerId: string, modelId: string) =>
     call<void>("select_default_model", { providerId, modelId }),
   startOllamaService: () => call<string>("start_ollama_service"),
+  stopOllamaService: () => call<string>("stop_ollama_service"),
+  pullOllamaModel: (modelName: string) =>
+    call<OllamaPullProgress>("pull_ollama_model", { modelName }),
+  pauseOllamaPull: (modelName: string) =>
+    call<boolean>("pause_ollama_pull", { modelName }),
+  cancelOllamaPull: (modelName: string) =>
+    call<boolean>("cancel_ollama_pull", { modelName }),
+  deleteOllamaModel: (modelName: string) =>
+    call<string>("delete_ollama_model", { modelName }),
 
-  // Chat projects & conversations
+  // Chat projects, nested project folders & conversations
   listProjects: () => call<ChatProject[]>("list_projects"),
   createProject: (name: string, description?: string) =>
     call<ChatProject>("create_project", { name, description: description ?? null }),
   renameProject: (id: string, name: string) => call<void>("rename_project", { id, name }),
   deleteProject: (id: string) => call<void>("delete_project", { id }),
 
+  listProjectFolders: () => call<ProjectFolder[]>("list_project_folders"),
+  createProjectFolder: (projectId: string, name: string) =>
+    call<ProjectFolder>("create_project_folder", { projectId, name }),
+  renameProjectFolder: (id: string, name: string) =>
+    call<void>("rename_project_folder", { id, name }),
+  deleteProjectFolder: (id: string) => call<void>("delete_project_folder", { id }),
+
   listConversations: () => call<ConversationRecord[]>("list_conversations"),
   createConversation: (
     title: string | null,
     providerId: string,
     modelId: string,
-    projectId?: string | null
+    projectId?: string | null,
+    folderId?: string | null
   ) =>
     call<ConversationRecord>("create_conversation", {
       title,
       providerId,
       modelId,
       projectId: projectId ?? null,
+      folderId: folderId ?? null,
     }),
   renameConversation: (conversationId: string, title: string) =>
     call<void>("rename_conversation", { conversationId, title }),
   moveConversationToProject: (conversationId: string, projectId: string | null) =>
     call<void>("move_conversation_to_project", { conversationId, projectId }),
+  moveConversationToFolder: (
+    conversationId: string,
+    projectId: string | null,
+    folderId: string | null
+  ) =>
+    call<void>("move_conversation_to_folder", { conversationId, projectId, folderId }),
   getMessages: (conversationId: string) =>
     call<MessageRecord[]>("get_messages", { conversationId }),
   switchConversationModel: (conversationId: string, providerId: string, modelId: string) =>
@@ -225,6 +253,28 @@ export const api = {
     if (!isTauriRuntime()) return Promise.resolve(() => {});
     return listen<AiWriteRequestEvent>("poma://ai-write-request", (e) => cb(e.payload));
   },
+  onOllamaPullProgress: (cb: (ev: OllamaPullProgress) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<OllamaPullProgress>("poma://ollama-pull-progress", (e) => cb(e.payload));
+  },
+  onPlaySound: (cb: (ev: PlaySoundEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return Promise.resolve(() => {});
+    return listen<PlaySoundEvent>("poma://play-sound", (e) => cb(e.payload));
+  },
+
+  // LibreHardwareMonitor lifecycle
+  getLhmStatus: () => call<LhmStatus>("get_lhm_status"),
+  startLhmService: () => call<string>("start_lhm_service"),
+  stopLhmService: () => call<string>("stop_lhm_service"),
+  pickLhmExeDialog: () => call<string | null>("pick_lhm_exe_dialog"),
+
+  // Native dialogs & notification sounds
+  pickFolderDialog: () => call<string | null>("pick_folder_dialog"),
+  pickMp3FileDialog: () => call<string | null>("pick_mp3_file_dialog"),
+  importNotificationSound: (sourcePath: string) =>
+    call<string>("import_notification_sound", { sourcePath }),
+  loadSoundDataUrl: (storedName: string) =>
+    call<string>("load_sound_data_url", { storedName }),
 
   // Version & In-App Auto-Updater
   getVersionInfo: () => call<VersionInfo>("get_version_info"),

@@ -34,6 +34,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -164,6 +165,21 @@ pub fn run() {
                                         .title(&format!("Poma Vigilance · {}", alert.title))
                                         .body(&alert.message)
                                         .show();
+                                    let sound_mode = settings
+                                        .get("vigilance_sound_mode")
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("default");
+                                    let sound_path = settings
+                                        .get("vigilance_sound_path")
+                                        .filter(|s| !s.is_empty())
+                                        .cloned();
+                                    let _ = bg_app.emit(
+                                        "poma://play-sound",
+                                        serde_json::json!({
+                                            "mode": sound_mode,
+                                            "path": sound_path,
+                                        }),
+                                    );
                                 }
                             }
 
@@ -219,6 +235,8 @@ pub fn run() {
                 }
             });
 
+            let ollama_pulls = Arc::new(providers::ollama::OllamaPullManager::new());
+
             app.manage(AppState {
                 db,
                 guardian,
@@ -227,6 +245,8 @@ pub fn run() {
                 files,
                 system,
                 automations,
+                ollama_pulls,
+                app_data_dir,
             });
             Ok(())
         })
@@ -257,14 +277,24 @@ pub fn run() {
             commands::discover_providers_and_models,
             commands::select_default_model,
             commands::start_ollama_service,
+            commands::stop_ollama_service,
+            commands::pull_ollama_model,
+            commands::pause_ollama_pull,
+            commands::cancel_ollama_pull,
+            commands::delete_ollama_model,
             commands::list_projects,
             commands::create_project,
             commands::rename_project,
             commands::delete_project,
+            commands::list_project_folders,
+            commands::create_project_folder,
+            commands::rename_project_folder,
+            commands::delete_project_folder,
             commands::list_conversations,
             commands::create_conversation,
             commands::rename_conversation,
             commands::move_conversation_to_project,
+            commands::move_conversation_to_folder,
             commands::get_messages,
             commands::switch_conversation_model,
             commands::delete_conversation,
@@ -293,6 +323,10 @@ pub fn run() {
             commands::restore_backup,
             commands::get_system_snapshot,
             commands::evaluate_system_alerts,
+            commands::get_lhm_status,
+            commands::start_lhm_service,
+            commands::stop_lhm_service,
+            commands::pick_lhm_exe_dialog,
             commands::run_optimizer_analysis,
             commands::request_optimizer_fix,
             commands::execute_optimizer_fix,
@@ -303,6 +337,10 @@ pub fn run() {
             commands::toggle_automation,
             commands::delete_automation,
             commands::run_automation_now,
+            commands::pick_folder_dialog,
+            commands::pick_mp3_file_dialog,
+            commands::import_notification_sound,
+            commands::load_sound_data_url,
             commands::get_version_info,
             commands::save_updater_endpoint,
             commands::check_for_updates,

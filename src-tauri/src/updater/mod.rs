@@ -639,7 +639,7 @@ mod tests {
     fn test_tauri_conf_updater_points_to_public_updates_repo() {
         let raw = include_str!("../../tauri.conf.json");
         let conf: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
-        assert_eq!(conf["version"], "0.3.3");
+        assert_eq!(conf["version"], "0.4.0");
         assert_eq!(conf["bundle"]["createUpdaterArtifacts"], true);
         assert_eq!(conf["plugins"]["updater"]["windows"]["installMode"], "passive");
         let endpoints = conf["plugins"]["updater"]["endpoints"]
@@ -652,8 +652,8 @@ mod tests {
     #[test]
     fn test_parse_embedded_changelog() {
         let entries = parse_changelog(EMBEDDED_CHANGELOG);
-        assert!(entries.len() >= 6, "expected at least 6 version entries, got {}", entries.len());
-        assert_eq!(entries[0].version, "0.3.3");
+        assert!(entries.len() >= 7, "expected at least 7 version entries, got {}", entries.len());
+        assert_eq!(entries[0].version, "0.4.0");
         assert!(!entries[0].notes.is_empty());
         assert!(entries.iter().any(|e| e.version == "0.1.0" && !e.notes.is_empty()));
     }

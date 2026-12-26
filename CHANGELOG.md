@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0] — 2026-12-26
+### Novedades
+- **Gestor completo de modelos de Ollama dentro de Poma AI**:
+  - Instala cualquier modelo oficial de Ollama directamente desde Configuración (catálogo por categorías: *Ligero / Rápido*, *Conversación*, *Programación*, *Razonamiento* y *Visión*, ordenados de menor a mayor exigencia y capacidad, más buscador por nombre para instalar cualquier etiqueta de Ollama).
+  - **Recomendador automático según tu hardware** (RAM y VRAM reales detectadas), tamaño en disco de cada modelo y **aviso detallado antes de instalar un modelo demasiado exigente** explicando exactamente qué se queda corto en tu ordenador.
+  - **Barra de progreso en vivo** con botones de **Pausar**, **Reanudar** (retomando capas en caché) y **Cancelar**, además de botón para **eliminar modelos instalados** y espacio total ocupado.
+- **Cerrar Ollama**: nuevo botón para detener el servicio local de Ollama desde la barra superior, Inicio o Configuración (además de ejecutarlo en segundo plano).
+- **Poma Guardian con explorador de carpetas nativo**: nuevo botón **Examinar...** para elegir carpetas visualmente desde Windows, conservando la opción de escribir la ruta manualmente.
+- **Sonidos de notificación personalizables**: tono predeterminado integrado, opción de silenciar o subir tu propio archivo `.mp3` con botón de prueba, configurable **por separado** para **Poma Vigilance** y para cada regla de notificación de **Poma Auto**.
+- **Carpetas de conversaciones dentro de Proyectos (Chat)**: crea, renombra y elimina subcarpetas dentro de cualquier proyecto y asigna o mueve chats a carpetas específicas.
+- **Control de LibreHardwareMonitor en Poma System**: aviso interactivo cuando no está instalado (al tocarlo abre la página oficial de descarga, más botón para ubicar su `.exe`) y botones directos para **Ejecutar** y **Cerrar** LibreHardwareMonitor.
+
 ## [0.3.3] — 2026-12-26
 ### Novedades y correcciones
 - **Informes de novedades desplegables por versión**: la pestaña **Versión** ahora integra directamente el historial completo de informes (`v0.1.0` hasta la versión actual y futuras versiones detectadas) con paneles desplegables interactivos para consultar en cualquier momento las novedades y correcciones de cada versión, incluso sin conexión o cuando Poma AI ya está al día.

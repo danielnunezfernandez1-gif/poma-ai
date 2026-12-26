@@ -29,6 +29,16 @@ pub struct ChatProject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectFolder {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub conversation_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationRecord {
     pub id: String,
     pub title: String,
@@ -36,6 +46,7 @@ pub struct ConversationRecord {
     pub model_id: String,
     pub system_prompt: String,
     pub project_id: Option<String>,
+    pub folder_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub message_count: i64,
@@ -279,11 +290,22 @@ impl Database {
                     created_at TEXT NOT NULL,
                     resolved_at TEXT
                 );
-                CREATE INDEX IF NOT EXISTS idx_folder_req_status ON folder_access_requests(status, created_at DESC);",
+                CREATE INDEX IF NOT EXISTS idx_folder_req_status ON folder_access_requests(status, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS project_folders (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES chat_projects(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_project_folders_project ON project_folders(project_id, updated_at DESC);",
             )?;
 
-            // Idempotent v0.2.0 column upgrades for existing v0.1.0 databases
+            // Idempotent column upgrades for existing databases
             let _ = conn.execute("ALTER TABLE conversations ADD COLUMN project_id TEXT", []);
+            let _ = conn.execute("ALTER TABLE conversations ADD COLUMN folder_id TEXT", []);
             let _ = conn.execute("ALTER TABLE automation_definitions ADD COLUMN last_run_at TEXT", []);
             let _ = conn.execute("ALTER TABLE automation_definitions ADD COLUMN last_result TEXT", []);
             Ok(())
@@ -310,6 +332,9 @@ impl Database {
                 ("background_interval_ms", "15000"),
                 ("minimize_to_tray", "false"),
                 ("alert_notifications_enabled", "true"),
+                ("vigilance_sound_mode", "default"),
+                ("vigilance_sound_path", ""),
+                ("lhm_exe_path", ""),
                 ("alert_cpu_usage_pct", "90"),
                 ("alert_cpu_temp_c", "85"),
                 ("alert_ram_usage_pct", "90"),
@@ -537,10 +562,89 @@ impl Database {
     pub fn delete_project(&self, id: &str) -> PomaResult<()> {
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE conversations SET project_id = NULL WHERE project_id = ?1",
+                "UPDATE conversations SET project_id = NULL, folder_id = NULL WHERE project_id = ?1",
                 params![id],
             )?;
+            conn.execute("DELETE FROM project_folders WHERE project_id = ?1", params![id])?;
             conn.execute("DELETE FROM chat_projects WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    // --- Project Folders (nested conversation folders inside projects) ---
+    pub fn create_project_folder(&self, project_id: &str, name: &str) -> PomaResult<ProjectFolder> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(PomaError::Validation("El nombre de la carpeta no puede estar vacío.".into()));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO project_folders (id, project_id, name, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, project_id, clean, now, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(ProjectFolder {
+            id,
+            project_id: project_id.to_string(),
+            name: clean.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            conversation_count: 0,
+        })
+    }
+
+    pub fn list_project_folders(&self) -> PomaResult<Vec<ProjectFolder>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT f.id, f.project_id, f.name, f.created_at, f.updated_at, COUNT(c.id) AS conv_count
+                 FROM project_folders f
+                 LEFT JOIN conversations c ON c.folder_id = f.id
+                 GROUP BY f.id
+                 ORDER BY f.updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(ProjectFolder {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    name: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    conversation_count: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
+    pub fn rename_project_folder(&self, id: &str, name: &str) -> PomaResult<()> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(PomaError::Validation("El nombre de la carpeta no puede estar vacío.".into()));
+        }
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE project_folders SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![clean, now, id],
+            )?;
+            if changed == 0 {
+                return Err(PomaError::NotFound(format!("ProjectFolder {id}")));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_project_folder(&self, id: &str) -> PomaResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET folder_id = NULL WHERE folder_id = ?1",
+                params![id],
+            )?;
+            conn.execute("DELETE FROM project_folders WHERE id = ?1", params![id])?;
             Ok(())
         })
     }
@@ -553,7 +657,7 @@ impl Database {
         model_id: &str,
         system_prompt: &str,
     ) -> PomaResult<ConversationRecord> {
-        self.create_conversation_in_project(title, provider_id, model_id, system_prompt, None)
+        self.create_conversation_in_folder(title, provider_id, model_id, system_prompt, None, None)
     }
 
     pub fn create_conversation_in_project(
@@ -564,6 +668,18 @@ impl Database {
         system_prompt: &str,
         project_id: Option<&str>,
     ) -> PomaResult<ConversationRecord> {
+        self.create_conversation_in_folder(title, provider_id, model_id, system_prompt, project_id, None)
+    }
+
+    pub fn create_conversation_in_folder(
+        &self,
+        title: &str,
+        provider_id: &str,
+        model_id: &str,
+        system_prompt: &str,
+        project_id: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> PomaResult<ConversationRecord> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let clean_title = if title.trim().is_empty() {
@@ -573,9 +689,9 @@ impl Database {
         };
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO conversations (id, title, provider_id, model_id, system_prompt, project_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, clean_title, provider_id, model_id, system_prompt, project_id, now, now],
+                "INSERT INTO conversations (id, title, provider_id, model_id, system_prompt, project_id, folder_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, clean_title, provider_id, model_id, system_prompt, project_id, folder_id, now, now],
             )?;
             Ok(())
         })?;
@@ -586,6 +702,7 @@ impl Database {
             model_id: model_id.to_string(),
             system_prompt: system_prompt.to_string(),
             project_id: project_id.map(str::to_string),
+            folder_id: folder_id.map(str::to_string),
             created_at: now.clone(),
             updated_at: now,
             message_count: 0,
@@ -596,7 +713,7 @@ impl Database {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT c.id, c.title, c.provider_id, c.model_id, c.system_prompt, c.project_id,
-                        c.created_at, c.updated_at, COUNT(m.id) AS msg_count
+                        c.folder_id, c.created_at, c.updated_at, COUNT(m.id) AS msg_count
                  FROM conversations c
                  LEFT JOIN messages m ON m.conversation_id = c.id
                  GROUP BY c.id
@@ -610,9 +727,10 @@ impl Database {
                     model_id: row.get(3)?,
                     system_prompt: row.get(4)?,
                     project_id: row.get(5)?,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    message_count: row.get(8)?,
+                    folder_id: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                    message_count: row.get(9)?,
                 })
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -623,7 +741,7 @@ impl Database {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT c.id, c.title, c.provider_id, c.model_id, c.system_prompt, c.project_id,
-                        c.created_at, c.updated_at, COUNT(m.id) AS msg_count
+                        c.folder_id, c.created_at, c.updated_at, COUNT(m.id) AS msg_count
                  FROM conversations c
                  LEFT JOIN messages m ON m.conversation_id = c.id
                  WHERE c.id = ?1
@@ -637,9 +755,10 @@ impl Database {
                         model_id: row.get(3)?,
                         system_prompt: row.get(4)?,
                         project_id: row.get(5)?,
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        message_count: row.get(8)?,
+                        folder_id: row.get(6)?,
+                        created_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                        message_count: row.get(9)?,
                     })
                 },
             )
@@ -653,11 +772,20 @@ impl Database {
         conversation_id: &str,
         project_id: Option<&str>,
     ) -> PomaResult<()> {
+        self.set_conversation_folder(conversation_id, project_id, None)
+    }
+
+    pub fn set_conversation_folder(
+        &self,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> PomaResult<()> {
         let now = Utc::now().to_rfc3339();
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE conversations SET project_id = ?1, updated_at = ?2 WHERE id = ?3",
-                params![project_id, now, conversation_id],
+                "UPDATE conversations SET project_id = ?1, folder_id = ?2, updated_at = ?3 WHERE id = ?4",
+                params![project_id, folder_id, now, conversation_id],
             )?;
             Ok(())
         })

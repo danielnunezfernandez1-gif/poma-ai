@@ -97,6 +97,15 @@ export interface ChatProject {
   conversation_count: number;
 }
 
+export interface ProjectFolder {
+  id: string;
+  project_id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  conversation_count: number;
+}
+
 export interface ConversationRecord {
   id: string;
   title: string;
@@ -104,6 +113,7 @@ export interface ConversationRecord {
   model_id: string;
   system_prompt: string;
   project_id: string | null;
+  folder_id: string | null;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -357,6 +367,32 @@ export interface AutomationStep {
     | "save_system_report"
     | "open_url";
   param: string;
+  sound_mode?: "default" | "off" | "custom";
+  sound_path?: string | null;
+}
+
+export interface OllamaPullProgress {
+  model: string;
+  status: string;
+  completed: number;
+  total: number;
+  percent: number | null;
+  done: boolean;
+  paused: boolean;
+  cancelled: boolean;
+  error: string | null;
+}
+
+export interface LhmStatus {
+  installed: boolean;
+  running: boolean;
+  exe_path: string | null;
+  download_url: string;
+}
+
+export interface PlaySoundEvent {
+  mode: "default" | "off" | "custom";
+  path?: string | null;
 }
 
 export interface AutomationDefinition {

@@ -12,7 +12,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +21,12 @@ pub struct AutomationStep {
     pub action: String,
     #[serde(default)]
     pub param: String,
+    /// Optional per-automation notification sound: "default" | "off" | "custom"
+    #[serde(default)]
+    pub sound_mode: Option<String>,
+    /// Optional stored custom MP3 filename/path when sound_mode == "custom"
+    #[serde(default)]
+    pub sound_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +231,18 @@ impl AutomationsService {
                             .title(&format!("Poma Auto · {}", def.name))
                             .body(&msg)
                             .show();
+                        let mode = step
+                            .sound_mode
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default");
+                        let _ = handle.emit(
+                            "poma://play-sound",
+                            serde_json::json!({
+                                "mode": mode,
+                                "path": step.sound_path,
+                            }),
+                        );
                     }
                     outputs.push(format!("Notificación enviada al equipo: {msg}"));
                 }
@@ -392,6 +410,8 @@ mod tests {
                 vec![AutomationStep {
                     action: "optimizer_scan".into(),
                     param: "".into(),
+                    sound_mode: None,
+                    sound_path: None,
                 }],
                 true,
             )

@@ -4,6 +4,7 @@ import {
   FilePlus2,
   FileText,
   Folder,
+  FolderOpen,
   FolderPlus,
   Save,
   Search,
@@ -344,14 +345,37 @@ export function FilesView() {
           </span>
         </div>
 
-        <div className="grid gap-2 md:grid-cols-[1fr_180px_auto_auto]">
+        <div className="grid gap-2 md:grid-cols-[1fr_auto_160px_auto_auto]">
           <input
             type="text"
             value={newPath}
             onChange={(e) => setNewPath(e.target.value)}
-            placeholder="Ruta absoluta (ej. C:\Usuarios\TuUsuario\Proyectos o /home/...)"
+            placeholder="Ruta absoluta (ej. C:\Usuarios\TuUsuario\Proyectos) o usa Examinar"
             className="poma-input font-mono text-xs"
           />
+          <button
+            type="button"
+            disabled={!nativeReady}
+            onClick={async () => {
+              try {
+                const picked = await api.pickFolderDialog();
+                if (picked) {
+                  setNewPath(picked);
+                  if (!newLabel.trim()) {
+                    const seg = picked.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+                    if (seg) setNewLabel(seg);
+                  }
+                }
+              } catch (err) {
+                pushToast("error", formatShortError(err));
+              }
+            }}
+            className="poma-btn-secondary !text-xs"
+            title="Buscar carpeta en tu equipo"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
+            Examinar...
+          </button>
           <input
             type="text"
             value={newLabel}

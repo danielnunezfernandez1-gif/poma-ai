@@ -1,12 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, isTauriRuntime } from "../lib/tauri";
 import { formatShortError } from "../lib/format";
+import { playNotificationSound } from "../lib/sound";
 import type {
   AppOverview,
   ExternalProviderDescriptor,
   FolderAccessRequestRecord,
   ModelInfo,
   NavSection,
+  OllamaPullProgress,
   PendingAuthorization,
   ProviderStatus,
   SystemAlert,
@@ -46,7 +48,11 @@ interface AppContextValue {
   selectedModel: ModelInfo | null;
   discovering: boolean;
   startingOllama: boolean;
+  stoppingOllama: boolean;
   startOllama: () => Promise<void>;
+  stopOllama: () => Promise<void>;
+  ollamaPulls: Record<string, OllamaPullProgress>;
+  clearOllamaPull: (model: string) => void;
   monitoringIntervalMs: number;
   setMonitoringIntervalMs: (ms: number) => Promise<void>;
   refreshDiscovery: (silent?: boolean) => Promise<void>;
@@ -91,6 +97,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [selectedModelId, setSelectedModelId] = useState<string>("");
   const [discovering, setDiscovering] = useState<boolean>(false);
   const [startingOllama, setStartingOllama] = useState<boolean>(false);
+  const [stoppingOllama, setStoppingOllama] = useState<boolean>(false);
+  const [ollamaPulls, setOllamaPulls] = useState<Record<string, OllamaPullProgress>>({});
   const [monitoringIntervalMs, setMonitoringIntervalState] = useState<number>(3000);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [guardianPrompt, setGuardianPrompt] = useState<GuardianPromptState | null>(null);
@@ -224,6 +232,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setStartingOllama(false);
     }
   }, [nativeReady, pushToast, refreshDiscovery]);
+
+  const stopOllama = useCallback(async () => {
+    if (!nativeReady) return;
+    setStoppingOllama(true);
+    try {
+      const msg = await api.stopOllamaService();
+      pushToast("info", msg);
+      await refreshDiscovery(true);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    } finally {
+      setStoppingOllama(false);
+    }
+  }, [nativeReady, pushToast, refreshDiscovery]);
+
+  const clearOllamaPull = useCallback((model: string) => {
+    setOllamaPulls((prev) => {
+      const next = { ...prev };
+      delete next[model];
+      return next;
+    });
+  }, []);
 
   const selectModel = useCallback(
     async (providerId: string, modelId: string) => {
@@ -429,6 +459,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
       .then((u) => unlisteners.push(u));
 
+    void api
+      .onOllamaPullProgress((ev) => {
+        setOllamaPulls((prev) => {
+          if (ev.done && !ev.paused && !ev.error) {
+            const next = { ...prev };
+            delete next[ev.model];
+            return next;
+          }
+          return { ...prev, [ev.model]: ev };
+        });
+      })
+      .then((u) => unlisteners.push(u));
+
+    void api
+      .onPlaySound((ev) => {
+        void playNotificationSound(ev.mode, ev.path);
+      })
+      .then((u) => unlisteners.push(u));
+
     return () => {
       for (const u of unlisteners) u();
     };
@@ -458,7 +507,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       selectedModel,
       discovering,
       startingOllama,
+      stoppingOllama,
       startOllama,
+      stopOllama,
+      ollamaPulls,
+      clearOllamaPull,
       monitoringIntervalMs,
       setMonitoringIntervalMs,
       refreshDiscovery,
@@ -499,7 +552,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       selectedModel,
       discovering,
       startingOllama,
+      stoppingOllama,
       startOllama,
+      stopOllama,
+      ollamaPulls,
+      clearOllamaPull,
       monitoringIntervalMs,
       setMonitoringIntervalMs,
       refreshDiscovery,

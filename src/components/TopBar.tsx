@@ -1,18 +1,18 @@
-import { Play, RefreshCw } from "lucide-react";
+import { Play, RefreshCw, Square } from "lucide-react";
 import type { NavSection } from "../lib/types";
 import { useApp } from "../store/appStore";
 import { ModelSelector } from "./ModelSelector";
 
 const TITLES: Record<NavSection, { title: string; subtitle: string }> = {
   home: { title: "Centro de control", subtitle: "Estado general de Poma AI y tu equipo" },
-  chat: { title: "Chat", subtitle: "Proyectos, modelos independientes por chat y acceso mediado por Guardian" },
+  chat: { title: "Chat", subtitle: "Proyectos, carpetas, modelos independientes y Poma Guardian" },
   files: { title: "Poma Guardian", subtitle: "Solicitudes de acceso del modelo, carpetas autorizadas y control seguro" },
   system: { title: "Poma System", subtitle: "Monitorización real, gráficas desplegables y alertas térmicas" },
   optimizer: { title: "Poma Optimizer", subtitle: "Diagnóstico basado en evidencia y soluciones autorizadas" },
-  automations: { title: "Poma Auto", subtitle: "Automatizaciones locales con disparadores y acciones personalizables" },
+  automations: { title: "Poma Auto", subtitle: "Automatizaciones locales con disparadores, sonidos y acciones personalizables" },
   history: { title: "Historial y Auditoría", subtitle: "Registro de Poma Guardian y copias de seguridad" },
-  version: { title: "Versión y Actualizaciones", subtitle: "Versión instalada, comprobación y actualización integrada" },
-  settings: { title: "Configuración", subtitle: "Proveedores, Poma Vigilance, alertas, permisos y datos" },
+  version: { title: "Versión y Actualizaciones", subtitle: "Versión instalada, informes por versión y actualización integrada" },
+  settings: { title: "Configuración", subtitle: "Modelos Ollama, Poma Vigilance, sonidos, alertas, permisos y datos" },
 };
 
 export function TopBar() {
@@ -23,7 +23,9 @@ export function TopBar() {
     nativeReady,
     ollamaStatus,
     startingOllama,
+    stoppingOllama,
     startOllama,
+    stopOllama,
   } = useApp();
   const meta = TITLES[activeSection];
 
@@ -47,11 +49,23 @@ export function TopBar() {
             type="button"
             onClick={() => void startOllama()}
             disabled={startingOllama}
-            title="Ejecutar el servicio local de Ollama"
+            title="Ejecutar el servicio local de Ollama en segundo plano"
             className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" />
             {startingOllama ? "Iniciando Ollama..." : "Ejecutar Ollama"}
+          </button>
+        )}
+        {nativeReady && ollamaStatus?.reachable && (
+          <button
+            type="button"
+            onClick={() => void stopOllama()}
+            disabled={stoppingOllama}
+            title="Cerrar el servicio local de Ollama"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+          >
+            <Square className="h-3 w-3" />
+            {stoppingOllama ? "Cerrando..." : "Cerrar Ollama"}
           </button>
         )}
         <button

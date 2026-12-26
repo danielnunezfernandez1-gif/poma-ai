@@ -19,7 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MarkdownView } from "../components/MarkdownView";
 import { formatShortError } from "../lib/format";
 import { api } from "../lib/tauri";
-import type { ChatProject, ConversationRecord, MessageRecord } from "../lib/types";
+import type { ChatProject, ConversationRecord, MessageRecord, ProjectFolder } from "../lib/types";
 import { useApp } from "../store/appStore";
 
 function formatElapsed(ms: number): string {
@@ -48,11 +48,18 @@ export function ChatView() {
   } = useApp();
 
   const [projects, setProjects] = useState<ChatProject[]>([]);
+  const [projectFolders, setProjectFolders] = useState<ProjectFolder[]>([]);
   const [selectedProjectFilter, setSelectedProjectFilter] = useState<string>("all"); // "all" | "none" | projectId
+  const [selectedFolderFilter, setSelectedFolderFilter] = useState<string | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
   const [renameProjectText, setRenameProjectText] = useState("");
+
+  const [creatingFolderProjectId, setCreatingFolderProjectId] = useState<string | null>(null);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderText, setRenameFolderText] = useState("");
 
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -85,8 +92,13 @@ export function ChatView() {
   const loadSidebarData = useCallback(async () => {
     if (!nativeReady) return;
     try {
-      const [projs, convs] = await Promise.all([api.listProjects(), api.listConversations()]);
+      const [projs, folders, convs] = await Promise.all([
+        api.listProjects(),
+        api.listProjectFolders(),
+        api.listConversations(),
+      ]);
       setProjects(projs);
+      setProjectFolders(folders);
       setConversations(convs);
       setActiveId((cur) => cur ?? (convs[0]?.id ?? null));
     } catch (err) {
@@ -137,8 +149,12 @@ export function ChatView() {
   const filteredConversations = useMemo(() => {
     if (selectedProjectFilter === "all") return conversations;
     if (selectedProjectFilter === "none") return conversations.filter((c) => !c.project_id);
-    return conversations.filter((c) => c.project_id === selectedProjectFilter);
-  }, [conversations, selectedProjectFilter]);
+    return conversations.filter((c) => {
+      if (c.project_id !== selectedProjectFilter) return false;
+      if (selectedFolderFilter) return c.folder_id === selectedFolderFilter;
+      return true;
+    });
+  }, [conversations, selectedProjectFilter, selectedFolderFilter]);
 
   const handleCreateProject = async () => {
     if (!newProjectName.trim()) return;
@@ -146,6 +162,7 @@ export function ChatView() {
       const created = await api.createProject(newProjectName.trim());
       setProjects((prev) => [created, ...prev]);
       setSelectedProjectFilter(created.id);
+      setSelectedFolderFilter(null);
       setNewProjectName("");
       setCreatingProject(false);
       pushToast("success", `Proyecto "${created.name}" creado.`);
@@ -171,11 +188,57 @@ export function ChatView() {
     try {
       await api.deleteProject(id);
       setProjects((prev) => prev.filter((p) => p.id !== id));
+      setProjectFolders((prev) => prev.filter((f) => f.project_id !== id));
       setConversations((prev) =>
-        prev.map((c) => (c.project_id === id ? { ...c, project_id: null } : c))
+        prev.map((c) => (c.project_id === id ? { ...c, project_id: null, folder_id: null } : c))
       );
-      if (selectedProjectFilter === id) setSelectedProjectFilter("all");
+      if (selectedProjectFilter === id) {
+        setSelectedProjectFilter("all");
+        setSelectedFolderFilter(null);
+      }
       pushToast("info", "Proyecto eliminado (los chats pasan a «Sin proyecto»).");
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
+  const handleCreateProjectFolder = async (projectId: string) => {
+    if (!newFolderName.trim()) return;
+    try {
+      const created = await api.createProjectFolder(projectId, newFolderName.trim());
+      setProjectFolders((prev) => [created, ...prev]);
+      setSelectedProjectFilter(projectId);
+      setSelectedFolderFilter(created.id);
+      setNewFolderName("");
+      setCreatingFolderProjectId(null);
+      pushToast("success", `Carpeta "${created.name}" creada en el proyecto.`);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
+  const handleRenameProjectFolder = async (id: string) => {
+    if (!renameFolderText.trim()) return;
+    try {
+      await api.renameProjectFolder(id, renameFolderText.trim());
+      setProjectFolders((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, name: renameFolderText.trim() } : f))
+      );
+      setRenamingFolderId(null);
+    } catch (err) {
+      pushToast("error", formatShortError(err));
+    }
+  };
+
+  const handleDeleteProjectFolder = async (id: string) => {
+    try {
+      await api.deleteProjectFolder(id);
+      setProjectFolders((prev) => prev.filter((f) => f.id !== id));
+      setConversations((prev) =>
+        prev.map((c) => (c.folder_id === id ? { ...c, folder_id: null } : c))
+      );
+      if (selectedFolderFilter === id) setSelectedFolderFilter(null);
+      pushToast("info", "Carpeta eliminada (las conversaciones siguen en el proyecto).");
     } catch (err) {
       pushToast("error", formatShortError(err));
     }
@@ -188,12 +251,14 @@ export function ChatView() {
       selectedProjectFilter !== "all" && selectedProjectFilter !== "none"
         ? selectedProjectFilter
         : null;
+    const targetFolder = targetProject ? selectedFolderFilter : null;
     try {
       const created = await api.createConversation(
         null,
         selectedProviderId,
         defaultModel,
-        targetProject
+        targetProject,
+        targetFolder
       );
       setConversations((prev) => [created, ...prev]);
       setActiveId(created.id);
@@ -217,11 +282,17 @@ export function ChatView() {
     }
   };
 
-  const handleMoveConversation = async (convId: string, projectId: string | null) => {
+  const handleMoveConversation = async (
+    convId: string,
+    projectId: string | null,
+    folderId: string | null = null
+  ) => {
     try {
-      await api.moveConversationToProject(convId, projectId);
+      await api.moveConversationToFolder(convId, projectId, folderId);
       setConversations((prev) =>
-        prev.map((c) => (c.id === convId ? { ...c, project_id: projectId } : c))
+        prev.map((c) =>
+          c.id === convId ? { ...c, project_id: projectId, folder_id: folderId } : c
+        )
       );
       void loadSidebarData();
     } catch (err) {
@@ -412,7 +483,10 @@ export function ChatView() {
           </div>
           <button
             type="button"
-            onClick={() => setSelectedProjectFilter("all")}
+            onClick={() => {
+              setSelectedProjectFilter("all");
+              setSelectedFolderFilter(null);
+            }}
             className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors ${
               selectedProjectFilter === "all"
                 ? "bg-forest-800/70 text-emerald-300"
@@ -424,7 +498,10 @@ export function ChatView() {
           </button>
           <button
             type="button"
-            onClick={() => setSelectedProjectFilter("none")}
+            onClick={() => {
+              setSelectedProjectFilter("none");
+              setSelectedFolderFilter(null);
+            }}
             className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors ${
               selectedProjectFilter === "none"
                 ? "bg-forest-800/70 text-emerald-300"
@@ -437,66 +514,191 @@ export function ChatView() {
             </span>
           </button>
 
-          {projects.map((p) => (
-            <div
-              key={p.id}
-              className={`group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs ${
-                selectedProjectFilter === p.id
-                  ? "bg-forest-800/70 text-emerald-300"
-                  : "text-mist-300 hover:bg-obsidian-800"
-              }`}
-            >
-              <Folder className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-              {renamingProjectId === p.id ? (
-                <div className="flex flex-1 items-center gap-1">
-                  <input
-                    type="text"
-                    value={renameProjectText}
-                    onChange={(e) => setRenameProjectText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void handleRenameProject(p.id);
-                      if (e.key === "Escape") setRenamingProjectId(null);
-                    }}
-                    className="poma-input !py-0.5 !px-1.5 !text-xs flex-1"
-                    autoFocus
-                  />
-                  <button type="button" onClick={() => void handleRenameProject(p.id)}>
-                    <Check className="h-3 w-3 text-emerald-400" />
-                  </button>
+          {projects.map((p) => {
+            const pFolders = projectFolders.filter((f) => f.project_id === p.id);
+            const isProjSelected = selectedProjectFilter === p.id;
+            return (
+              <div key={p.id} className="space-y-0.5">
+                <div
+                  className={`group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs ${
+                    isProjSelected && !selectedFolderFilter
+                      ? "bg-forest-800/70 text-emerald-300"
+                      : isProjSelected
+                        ? "bg-forest-900/40 text-emerald-200"
+                        : "text-mist-300 hover:bg-obsidian-800"
+                  }`}
+                >
+                  <Folder className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                  {renamingProjectId === p.id ? (
+                    <div className="flex flex-1 items-center gap-1">
+                      <input
+                        type="text"
+                        value={renameProjectText}
+                        onChange={(e) => setRenameProjectText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void handleRenameProject(p.id);
+                          if (e.key === "Escape") setRenamingProjectId(null);
+                        }}
+                        className="poma-input !py-0.5 !px-1.5 !text-xs flex-1"
+                        autoFocus
+                      />
+                      <button type="button" onClick={() => void handleRenameProject(p.id)}>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedProjectFilter(p.id);
+                          setSelectedFolderFilter(null);
+                        }}
+                        className="flex-1 truncate text-left"
+                      >
+                        {p.name}
+                      </button>
+                      <span className="text-2xs text-mist-500">{p.conversation_count}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatingFolderProjectId((cur) => (cur === p.id ? null : p.id));
+                          setNewFolderName("");
+                        }}
+                        className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-emerald-300"
+                        title="Nueva carpeta de conversaciones en este proyecto"
+                      >
+                        <FolderPlus className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingProjectId(p.id);
+                          setRenameProjectText(p.name);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-emerald-300"
+                        title="Renombrar proyecto"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteProject(p.id)}
+                        className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-red-300"
+                        title="Eliminar proyecto"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </>
+                  )}
                 </div>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedProjectFilter(p.id)}
-                    className="flex-1 truncate text-left"
-                  >
-                    {p.name}
-                  </button>
-                  <span className="text-2xs text-mist-500">{p.conversation_count}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRenamingProjectId(p.id);
-                      setRenameProjectText(p.name);
-                    }}
-                    className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-emerald-300"
-                    title="Renombrar proyecto"
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteProject(p.id)}
-                    className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-red-300"
-                    title="Eliminar proyecto"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </>
-              )}
-            </div>
-          ))}
+
+                {/* Inline create folder input */}
+                {creatingFolderProjectId === p.id && (
+                  <div className="flex items-center gap-1 pl-5 pr-1 py-1">
+                    <input
+                      type="text"
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleCreateProjectFolder(p.id);
+                        if (e.key === "Escape") setCreatingFolderProjectId(null);
+                      }}
+                      placeholder="Nombre de carpeta..."
+                      className="poma-input !py-0.5 !px-2 !text-2xs flex-1"
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCreateProjectFolder(p.id)}
+                      className="text-emerald-400 hover:text-emerald-300"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCreatingFolderProjectId(null)}
+                      className="text-mist-400 hover:text-mist-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Nested folders inside project */}
+                {pFolders.length > 0 && (
+                  <div className="pl-4 space-y-0.5 border-l border-emerald-500/15 ml-3">
+                    {pFolders.map((f) => {
+                      const activeFolder = isProjSelected && selectedFolderFilter === f.id;
+                      return (
+                        <div
+                          key={f.id}
+                          className={`group flex items-center gap-1.5 rounded-md px-2 py-1 text-2xs ${
+                            activeFolder
+                              ? "bg-forest-800/80 text-emerald-300"
+                              : "text-mist-400 hover:bg-obsidian-800 hover:text-mist-200"
+                          }`}
+                        >
+                          <Folder className="h-3 w-3 text-emerald-400/80 shrink-0" />
+                          {renamingFolderId === f.id ? (
+                            <div className="flex flex-1 items-center gap-1">
+                              <input
+                                type="text"
+                                value={renameFolderText}
+                                onChange={(e) => setRenameFolderText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") void handleRenameProjectFolder(f.id);
+                                  if (e.key === "Escape") setRenamingFolderId(null);
+                                }}
+                                className="poma-input !py-0.5 !px-1.5 !text-2xs flex-1"
+                                autoFocus
+                              />
+                              <button type="button" onClick={() => void handleRenameProjectFolder(f.id)}>
+                                <Check className="h-3 w-3 text-emerald-400" />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedProjectFilter(p.id);
+                                  setSelectedFolderFilter(f.id);
+                                }}
+                                className="flex-1 truncate text-left"
+                              >
+                                {f.name}
+                              </button>
+                              <span className="text-[10px] text-mist-500">{f.conversation_count}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRenamingFolderId(f.id);
+                                  setRenameFolderText(f.name);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-emerald-300"
+                                title="Renombrar carpeta"
+                              >
+                                <Pencil className="h-2.5 w-2.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteProjectFolder(f.id)}
+                                className="opacity-0 group-hover:opacity-100 text-mist-400 hover:text-red-300"
+                                title="Eliminar carpeta"
+                              >
+                                <Trash2 className="h-2.5 w-2.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {/* Conversations list */}
@@ -605,7 +807,7 @@ export function ChatView() {
               <select
                 value={activeConv.project_id ?? ""}
                 onChange={(e) =>
-                  void handleMoveConversation(activeConv.id, e.target.value || null)
+                  void handleMoveConversation(activeConv.id, e.target.value || null, null)
                 }
                 className="poma-input !w-auto !py-1 !text-xs"
                 aria-label="Proyecto de la conversación"
@@ -618,6 +820,32 @@ export function ChatView() {
                   </option>
                 ))}
               </select>
+
+              {activeConv.project_id &&
+                projectFolders.some((f) => f.project_id === activeConv.project_id) && (
+                  <select
+                    value={activeConv.folder_id ?? ""}
+                    onChange={(e) =>
+                      void handleMoveConversation(
+                        activeConv.id,
+                        activeConv.project_id,
+                        e.target.value || null
+                      )
+                    }
+                    className="poma-input !w-auto !py-1 !text-xs"
+                    aria-label="Carpeta dentro del proyecto"
+                    title="Asignar chat a una carpeta del proyecto"
+                  >
+                    <option value="">Raíz del proyecto</option>
+                    {projectFolders
+                      .filter((f) => f.project_id === activeConv.project_id)
+                      .map((f) => (
+                        <option key={f.id} value={f.id}>
+                          Carpeta: {f.name}
+                        </option>
+                      ))}
+                  </select>
+                )}
 
               <select
                 value={activeChatModel}
